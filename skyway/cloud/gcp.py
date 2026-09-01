@@ -410,13 +410,27 @@ class GCP(Cloud):
         usage = usage + running_cost
         remaining_balance = user_budget - usage
         unit_price = node_cfg['price']
+
+        if walltime is None or walltime == "":
+            walltime_str = "00:30:00"
+        else:
+            walltime_str = walltime
+        pt = datetime.strptime(walltime_str, "%H:%M:%S")
+        walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
+        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second / 60)
+        projected_cost = unit_price * walltime_hours
+
+        if remaining_balance <= 0 or remaining_balance < projected_cost:
+            print(f"User budget: ${user_budget:.3f}")
+            print(f"+ Usage    : ${usage:.3f}")
+            print(f"+ Available: ${remaining_balance:.3f}")
+            print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+            return
+
         if need_confirmation == True:
             print(f"User budget: ${user_budget:.3f}")
             print(f"+ Usage    : ${usage:.3f}")
             print(f"+ Available: ${remaining_balance:.3f}")
-            if remaining_balance <= 0:
-                print("The current budget is not sufficient for this request.")
-                return
             response = input(f"Do you want to create an instance of type {node_type} (${unit_price}/hr)? (y/n) ")
             if response == 'n':
                 return
@@ -442,14 +456,6 @@ class GCP(Cloud):
         networks = self.driver.ex_list_networks()
         network = next((net for net in networks if net.name == vpc_name), None)
         subnets = self.driver.ex_list_subnetworks()
-
-        if walltime is None or walltime == "":
-            walltime_str = "00:30:00"
-        else:
-            walltime_str = walltime
-
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second/60)
 
         for node_name in node_names:
             gpu_type = None
@@ -526,7 +532,8 @@ class GCP(Cloud):
                         print(f"  (using fallback zone: {zone})")
                     break
                 except libcloud.common.google.ResourceNotFoundError as e:
-                    print(f'Zone {zone}: resource not found ({e})')
+                    if getattr(e, 'value', {}).get('reason') != 'notFound':
+                        print(f'Zone {zone}: resource not found ({e})')
                 except libcloud.common.google.GoogleBaseError as e:
                     print(f'Zone {zone}: Google Cloud error ({e})')
                 except Exception as e:
@@ -534,7 +541,7 @@ class GCP(Cloud):
                         from google.api_core import exceptions as gapi_exc
                         if isinstance(e, gapi_exc.GoogleAPICallError):
                             instance_type = node_cfg.get('tpu-type') if _is_tpu else node_cfg.get('name', node_type)
-                            print(f'- Zone {zone}: {instance_type} is not available.')
+                            #print(f'- Zone {zone}: {instance_type} is not available.')
                         else:
                             print(f'Zone {zone}: {e}')
                             traceback.print_exc()
@@ -558,7 +565,7 @@ class GCP(Cloud):
                 if zone_idx == 0 and node_obj is None:
                     fallbacks = [z for z in self.get_locations() if z != preferred_zone]
                     zones_to_try.extend(fallbacks)
-                    print(f"  Retry in other US zones:")
+                    #print(f"  Retry in other US zones:")
 
             if node_obj is None:
                 print(f"Failed to create {node_name} in any available US zone.")
@@ -811,6 +818,16 @@ class GCP(Cloud):
                 usage = usage + running_cost
                 remaining_balance = user_budget - usage
                 unit_price = self.get_unit_price_instance(node)
+                walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
+                projected_cost = unit_price * walltime_hours
+
+                if remaining_balance <= 0 or remaining_balance < projected_cost:
+                    print(f"User budget: ${user_budget:.3f}")
+                    print(f"+ Usage    : ${usage:.3f}")
+                    print(f"+ Available: ${remaining_balance:.3f}")
+                    print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                    return
+
                 if need_confirmation == True:
                     print(f"User budget: ${user_budget:.3f}")
                     print(f"+ Usage    : ${usage:.3f}")
@@ -899,6 +916,16 @@ class GCP(Cloud):
                 usage = usage + running_cost
                 remaining_balance = user_budget - usage
                 unit_price = self.get_unit_price_instance(tpu_node)
+                walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
+                projected_cost = unit_price * walltime_hours
+
+                if remaining_balance <= 0 or remaining_balance < projected_cost:
+                    print(f"User budget: ${user_budget:.3f}")
+                    print(f"+ Usage    : ${usage:.3f}")
+                    print(f"+ Available: ${remaining_balance:.3f}")
+                    print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                    return
+
                 if need_confirmation:
                     print(f"User budget: ${user_budget:.3f}")
                     print(f"+ Usage    : ${usage:.3f}")
