@@ -765,7 +765,7 @@ class AWS(Cloud):
 
         df = pd.read_pickle(self.usage_history)
         df_user = df.loc[df['User'] == user_name]
-        
+
         history = df_user[['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance']]
         return history
 
@@ -976,9 +976,10 @@ class AWS(Cloud):
             return self.vendor['node-types'][node_type]['price']
         return -1.0
 
-    def get_running_cost(self, verbose=True):
+    def get_running_cost(self, verbose=True, user_name=None):
         instances = self.get_instances()
-        user_name = os.environ['USER']
+        if user_name is None:
+            user_name = os.environ['USER']
 
         nodes = []
         total_cost = 0.0

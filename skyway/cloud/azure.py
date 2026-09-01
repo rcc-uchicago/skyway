@@ -799,7 +799,7 @@ class AZURE(Cloud):
 
         df = pd.read_pickle(self.usage_history)
         df_user = df.loc[df['User'] == user_name]
-        
+
         history = df_user[['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance']]
         return history
 
@@ -963,10 +963,11 @@ class AZURE(Cloud):
                 return power_state.lower()
         return 'unknown'
 
-    def get_running_cost(self, verbose=True):
+    def get_running_cost(self, verbose=True, user_name=None):
 
         current_time = datetime.now(timezone.utc)
-        user_name = os.environ['USER']
+        if user_name is None:
+            user_name = os.environ['USER']
 
         nodes = []
         total_cost = 0.0
