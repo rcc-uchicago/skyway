@@ -32,12 +32,15 @@ class InstanceDescriptor:
     # 'shutdown' does not replace the one already scheduled
     SHUTDOWN_FALLBACK_CMD = "sudo shutdown -c; sudo shutdown -P +1"
 
-    def __init__(self, jobname: str, account_name: str, node_type: str, walltime: str, vendor_name: str):
+    def __init__(self, jobname: str, account_name: str, node_type: str, walltime: str, vendor_name: str,
+                 image_id: str = ""):
         self.jobname = jobname
         self.account_name = account_name
         self.node_type = node_type
         self.walltime = walltime
         self.vendor_name = vendor_name
+        # empty: boot the account's default image (image_name in the account config)
+        self.image_id = image_id
 
         self.account = None
         if 'aws' in vendor_name:
@@ -63,7 +66,8 @@ class InstanceDescriptor:
         """
         attempt = 1
         while True:
-            nodes = self.account.create_nodes(self.node_type, [self.jobname], need_confirmation=False, walltime=self.walltime)
+            nodes = self.account.create_nodes(self.node_type, [self.jobname], need_confirmation=False,
+                                              walltime=self.walltime, image_id=self.image_id)
             if nodes or not retry:
                 return nodes
             if getattr(self.account, 'capacity_exhausted', False) is not True:
@@ -367,6 +371,8 @@ if __name__ == "__main__":
     parser.add_argument('--max-attempts', type=int, default=10, metavar='N',
                         help="With --retry, the maximum number of zone scans, "
                              "including the first one (default: 10)")
+    parser.add_argument('-i', '--image-id', dest='image_id', default="",
+                        help="Custom boot image (default: the image_name of the account)")
     parser.add_argument(dest='script', help="Job script to submit")
     cli_args = parser.parse_args()
     if cli_args.retry_interval < 1:
@@ -410,7 +416,8 @@ if __name__ == "__main__":
         raise Exception("SKYWAYROOT is not defined.")
 
     # create an instance descriptor
-    instanceDescriptor = InstanceDescriptor(job_name, account_name, node_type, walltime, vendor_name)
+    instanceDescriptor = InstanceDescriptor(job_name, account_name, node_type, walltime, vendor_name,
+                                            image_id=cli_args.image_id)
 
     # submit job
     instanceDescriptor.submitJob(script_name=script, pre_execute=skyway_cmds,
