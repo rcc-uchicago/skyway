@@ -12,6 +12,7 @@ import io
 import logging
 import os
 import random
+import re
 import subprocess
 from tabulate import tabulate
 import traceback
@@ -516,10 +517,17 @@ class AWS(Cloud):
                     if response != 'y':
                         continue
 
+                # the stop time is replaced by the termination time once the
+                # instance is terminated, so record the last session first
+                if not was_running:
+                    self.close_previous_session(instance, instance.instance_id,
+                                                self.get_unit_price_instance(instance),
+                                                instance_name)
+
                 instance.terminate()
 
                 if not was_running:
-                    print(f"{instance_name} was already stopped; usage history left unchanged.")
+                    print(f"{instance_name} was already stopped; no additional cost.")
                     instances.append(instance)
                     continue
 
@@ -658,6 +666,13 @@ class AWS(Cloud):
                 if instance_user_name != user_name:
                     print(f"Cannot restart an instance {instance_name} from other users")
                     continue
+
+                # record the last session before the budget check, so a stale
+                # projection does not count against the balance, and before the
+                # start, which replaces the stop time
+                self.close_previous_session(instance, instance.instance_id,
+                                            self.get_unit_price_instance(instance),
+                                            instance_name)
 
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
@@ -991,6 +1006,34 @@ class AWS(Cloud):
                     if tag['Value'] == instance_name:
                         return instance.instance_id
         return ''
+
+    def get_session_start_time(self, instance):
+        """When the instance last started; launch_time resets on every start."""
+        return instance.launch_time
+
+    def get_last_stop_time(self, instance):
+        """
+        When a stopped instance last stopped, or None.
+
+        Checks the SkywayStopTime tag first (written by skyway_batch background
+        jobs just before shutdown). Falls back to the timestamp embedded in
+        StateTransitionReason for instances stopped via the AWS API; that field
+        has no timestamp for OS-initiated shutdowns, and is replaced when the
+        instance is started again or terminated.
+        """
+        if instance.state['Name'] not in ('stopped', 'terminated'):
+            return None
+        for tag in (instance.tags or []):
+            if tag['Key'] == 'SkywayStopTime':
+                try:
+                    return datetime.strptime(tag['Value'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                except ValueError:
+                    pass
+        reason = instance.state_transition_reason or ''
+        m = re.search(r'\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GMT\)', reason)
+        if m:
+            return datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+        return None
 
     def get_instance_user_name(self, instance):
         """Member function: get_instance_user_name

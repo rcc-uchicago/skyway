@@ -57,6 +57,19 @@ def is_capacity_error(exc):
     return any(marker in text for marker in CAPACITY_ERROR_MARKERS)
 
 
+def is_projected_cost(cost, unit_price, epsilon=0.01):
+    """
+    True if cost looks like the walltime projection written when a session
+    starts: a whole number of minutes at unit_price. A cost computed from an
+    actual stop time almost never lands on a whole minute.
+    """
+    if unit_price is None or unit_price <= 0 or cost <= 0:
+        return False
+    implied_minutes = cost / unit_price * 60.0
+    rounded = round(implied_minutes)
+    return rounded >= 1 and abs(implied_minutes - rounded) <= epsilon
+
+
 # Provide the API for child classes to override
 
 class Cloud():
@@ -265,6 +278,72 @@ class Cloud():
         ref = pd.Timestamp(now if now is not None else datetime.now(timezone.utc))
         ref = ref.tz_localize('UTC') if ref.tz is None else ref.tz_convert('UTC')
         return end <= ref
+
+    def get_last_stop_time(self, node):
+        """
+        When a stopped node last stopped, as a timezone-aware datetime, or None
+        if the node is not stopped or the vendor does not report it.
+        """
+        return None
+
+    def get_session_start_time(self, node):
+        """
+        When the node's current (or, if stopped, last) session began, as a
+        timezone-aware datetime, or None if unknown.
+        """
+        return None
+
+    def close_previous_session(self, node, instance_id, unit_price, label):
+        """
+        Record the actual end of the last session of a stopped instance.
+
+        A session that ends without Skyway (the walltime shutdown, a shutdown
+        from inside the VM, a batch job stopping its instance) keeps the
+        projection written at launch. The cloud keeps the real stop time only
+        until the instance is started again or deleted, so restart_nodes and
+        destroy_nodes call this first, before the stop time is overwritten.
+
+        Only a row that still holds its projection is rewritten; a row closed
+        by stop_nodes already has the right End. Returns True if a row changed.
+        Never raises: the restart or destroy goes ahead either way.
+        """
+        try:
+            if not os.path.isfile(self.usage_history):
+                return False
+            if unit_price is None or unit_price <= 0:
+                return False
+            session_start = self.get_session_start_time(node)
+            if session_start is None:
+                return False
+            stop_time = self.get_last_stop_time(node)
+            if stop_time is None:
+                return False
+
+            df = pd.read_pickle(self.usage_history)
+            idx = self._find_session_row(df, instance_id, session_start)
+            if idx is None:
+                return False
+            try:
+                old_cost = float(df.loc[idx, 'Cost'])
+            except (TypeError, ValueError):
+                return False
+            if not is_projected_cost(old_cost, unit_price):
+                return False
+            start = pd.to_datetime(df.loc[idx, 'Start'], format='mixed', utc=True,
+                                   errors='coerce')
+            if pd.isna(start) or stop_time <= start:
+                return False
+
+            self._close_usage_row(df, idx, stop_time, unit_price)
+            df.to_pickle(self.usage_history)
+            new_cost = float(df.loc[idx, 'Cost'])
+            print(f"Recorded the previous session of {label}: stopped at "
+                  f"{stop_time.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC, "
+                  f"cost ${old_cost:.4f} -> ${new_cost:.4f}")
+            return True
+        except Exception as e:
+            print(f"WARNING: could not record the previous session of {label}: {e}")
+            return False
 
     def _abort_restart_session(self, df, unit_price, label, reason, stop_fn):
         """

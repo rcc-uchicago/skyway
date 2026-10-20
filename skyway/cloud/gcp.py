@@ -389,6 +389,23 @@ class GCP(Cloud):
             return None
         return datetime.strptime(ts, '%Y-%m-%dT%H:%M:%S.%f%z')
 
+    def get_last_stop_time(self, node):
+        """
+        When a stopped node last stopped (lastStopTimestamp), or None if the
+        node is still running or the field is absent.
+        """
+        if node.state not in ('terminated', 'stopped'):
+            return None
+        ts = self.get_raw_instance(node).get('lastStopTimestamp')
+        if not ts:
+            return None
+        for fmt in ('%Y-%m-%dT%H:%M:%S.%f%z', '%Y-%m-%dT%H:%M:%S%z'):
+            try:
+                return datetime.strptime(ts, fmt)
+            except ValueError:
+                continue
+        return None
+
     def get_group_members(self):
         """
         List all the users in this account
@@ -1023,6 +1040,13 @@ class GCP(Cloud):
                     print(f"Cannot restart an instance {node.name} created by other users")
                     continue
 
+                # record the last session before the budget check, so a stale
+                # projection does not count against the balance, and before the
+                # start, which replaces the timestamps that identify the session
+                self.close_previous_session(node, node.id,
+                                            self.get_unit_price_instance(node),
+                                            node.name)
+
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
                 running_cost = self.get_running_cost(verbose=False)
@@ -1337,10 +1361,16 @@ class GCP(Cloud):
                     if response != 'y':
                         continue
 
+                # a deleted instance no longer reports when it stopped, so
+                # record the last session first
+                if not was_running:
+                    self.close_previous_session(node, node.id,
+                                                instance_unit_cost, node.name)
+
                 self.driver.destroy_node(node)
 
                 if not was_running:
-                    print(f"{node.name} was already stopped; usage history left unchanged.")
+                    print(f"{node.name} was already stopped; no additional cost.")
                     continue
 
                 # record the running time and cost
@@ -1397,7 +1427,7 @@ class GCP(Cloud):
                         continue
                 self._destroy_tpu_node(short_name, tpu_zone)
                 if not was_running:
-                    print(f"{short_name} was already stopped; usage history left unchanged.")
+                    print(f"{short_name} was already stopped; no additional cost.")
                     continue
                 creation_time_str = creation_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
