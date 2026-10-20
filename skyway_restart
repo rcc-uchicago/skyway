@@ -124,7 +124,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     # create an instance descriptor (like with the dashboard)
-    instanceDescriptor = InstanceDescriptor(job_name, account_name, vendor_name, walltime)
+    instanceDescriptor = InstanceDescriptor(job_name, account_name, vendor_name, walltime=walltime)
 
     # stop the job
     node_names = [job_name]
