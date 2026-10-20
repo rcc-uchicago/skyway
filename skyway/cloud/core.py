@@ -4,6 +4,7 @@
 # Maintainer: Yuxing Peng, Trung Nguyen
 
 import os
+import pwd
 from datetime import datetime, timezone
 import pandas as pd
 import yaml
@@ -85,6 +86,36 @@ class Cloud():
         if raw is None or raw == '':
             return 0.90
         return min(float(raw), 0.99)
+
+    def get_admins(self):
+        """
+        Return the user names listed under 'admin' in the account YAML.
+
+        Accepts a list (admin: [user1, user2]) or a plain scalar; YAML folds
+        names on continuation lines into one string, so split on commas and
+        whitespace.
+        """
+        raw = (getattr(self, 'account', None) or {}).get('admin')
+        if raw is None or raw == '':
+            return []
+        if isinstance(raw, (list, tuple)):
+            return [str(name).strip() for name in raw if str(name).strip()]
+        return str(raw).replace(',', ' ').split()
+
+    def is_admin(self, user_name=None):
+        """
+        Whether user_name (default: the login running this process) may run
+        the admin-only operations of this account. An account without an
+        'admin' entry has no restriction.
+
+        The login comes from the process UID, not $USER, which anyone can set.
+        """
+        admins = self.get_admins()
+        if not admins:
+            return True
+        if user_name is None:
+            user_name = pwd.getpwuid(os.getuid()).pw_name
+        return user_name in admins
 
     def check_valid_user(self, user_name, verbose=False):
         '''

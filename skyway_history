@@ -1071,6 +1071,10 @@ if __name__ == '__main__':
     if account is None:
         sys.exit(f"Failed to create account object for '{args.account}'.")
 
+    if modes and not account.is_admin():
+        sys.exit(f"{modes[0]} is restricted to the admins of {args.account} "
+                 f"({', '.join(account.get_admins())}).")
+
     if args.from_cloud:
         _from_cloud(account, vendor_name, args.username, args.all_users,
                     args.instance_filter, args.add_missing,

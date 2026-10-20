@@ -175,6 +175,7 @@ The following entries under `account` are optional:
 | `usage_history_path` | Folder of the usage history `usage-<account>.pkl` (default: `etc/accounts/`). Point every installation of the same account to the same folder, so that there is a single usage history. |
 | `post_boot_script` | Script under `etc/accounts/` that is run on an instance after it is created or restarted (GCP), e.g. to mount shared storage. |
 | `vpc_name`, `subnet_name` | GCP network and subnet of the instances (default network: `vpc1`). |
+| `admin` | Users allowed to run the admin-only operations: `skyway_budget --set/--add`, the repair modes of `skyway_history`, and `skyway_usage --reconcile`. A list (`admin: [user1, user2]`) or a single name. If the entry is absent, everyone can run them. |
 
 In `cloud.yaml`, each vendor can set `warning_threshold`, the fraction of the budget (e.g. `0.9`) at which `skyway_watchdog` starts warning about a user's running instances.
 
@@ -201,8 +202,8 @@ skyway_usage -A rcc-gcp -u user1 --reconcile --apply   # back up the PKL, then w
 * The cloud only reports the latest stop of an instance, so only the latest row of each instance is reconciled. Older rows of a restarted instance are listed and skipped.
 * Rows of instances that are still running, or that no longer exist in the cloud, are skipped.
 
-!!! warning
-    Run `--reconcile` before a stopped instance is restarted or cancelled. After a restart, the row that needs fixing is no longer the latest one. After a cancel, the stop time is lost: a deleted GCP instance is no longer listed, and an AWS instance reports its termination time instead of its stop time, so the idle hours in between would be billed. Rows that `--reconcile` cannot fix can be repaired with `skyway_history`.
+!!! note
+    Restarting or cancelling a stopped instance is billing-safe, but it can keep `--reconcile` from correcting the previous session, which then stays at its full-walltime projection. This only overstates the user's usage in Skyway (the cloud bills the actual runtime), and only by the unused walltime, so it matters for sessions that stopped early, e.g. a batch job that finished before its walltime. After a restart, that row is no longer the latest one. After a cancel, a GCP instance is no longer listed, and an AWS instance briefly reports its termination time instead of its stop time (check the dry run for unusually large increases). Rows that `--reconcile` cannot fix can be repaired with `skyway_history`.
 
 ## Admin tools
 

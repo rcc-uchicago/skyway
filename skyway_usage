@@ -355,6 +355,9 @@ if __name__ == "__main__":
 
     # reconcile stale usage rows against the cloud before displaying
     if reconcile:
+        if not instanceDescriptor.account.is_admin():
+            raise SystemExit(f"--reconcile is restricted to the admins of {account_name} "
+                             f"({', '.join(instanceDescriptor.account.get_admins())}).")
         reconcile_user = user_name if user_name is not None else os.environ['USER']
         _reconcile(instanceDescriptor.account, vendor_name, reconcile_user, apply_changes)
         print("")
