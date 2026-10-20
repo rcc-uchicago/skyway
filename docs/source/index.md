@@ -6,7 +6,7 @@ The official [Skyway](https://cloud-skyway.rcc.uchicago.edu/) homepage gives use
 
 ## Overview
 
-From the user persepectives, Skyway functions in a similar way to a HPC cluster where they can transfer data in and out, compile software or load existing modules, submit jobs either to on-premises compute nodes, or to virtual machines (aka instances) from a cloud service provider. The [User Guide](user_overview.md) provides more information.
+From the user perspectives, Skyway functions in a similar way to a HPC cluster where they can transfer data in and out, compile software or load existing modules, submit jobs either to on-premises compute nodes, or to virtual machines (aka instances) from a cloud service provider. The [User Guide](user_overview.md) provides more information.
 
 The [Developer Guide](developer_overview.md) describes ways to add more functionalities to Skyway.
 

@@ -35,7 +35,7 @@ For instance, the AWS VM types currently available through Skyway can be found i
 |  <div style="width:100px">VM Type</div> | AWS EC2 Instance | Configuration | Description |  
 | ----------- | ----------- | ----------- | ----------- |  
 | t1  | t2.micro    | 1 core, 1GB RAM | for testing and building software |
-| c1  | c5.large    | 1 core, 4B RAM | for serial jobs                   |
+| c1  | c5.large    | 1 core, 4GB RAM | for serial jobs                   |
 | c8  | c5.4xlarge  | 8 cores, 32GB RAM | for medium sized multicore jobs | 
 | c36 | c5.18xlarge | 36 cores, 144GB RAM | for large memory jobs         |
 | g1  | p3.2xlarge  | 4 cores, 61 GB RAM, 1x V100 GPU | for GPU jobs                         |
@@ -64,6 +64,8 @@ Expected behavior: If a VM is successfully provisioned, Skyway will show its pub
   ```
 
 Expected behavior: The output shows all the running and stopped VMs under the cloud account.
+
+To show only the VMs of a particular user, add `-u [user-name]`.
 
 ### Transfer data
 
@@ -129,49 +131,64 @@ Expected behavior: You can see the Jupyter Notebook session with the folder and 
 
 To stop an instance, you use the `skyway_stop` command with your account and the instance ID:
   ```
-  skyway_stop -A=your-cloud-account -i [instanceID]
+  skyway_stop -A your-cloud-account -i [instanceID]
   ```
-The stopped instance does not get charged and the data on the VM is preserved. The data on the persistent storage remains, but not on the home folder.
+You can also give the job name instead of `-i [instanceID]`. A stopped instance is not charged for compute time, and its disk (including your home folder on the VM) is preserved until the instance is cancelled.
 
 Expected behavior: The command returns without any error message. `skyway_list` shows the VM in the `stopped` status.
 
 To restart a stopped instance, you use the `skyway_restart` command with your account and the instance ID:
   ```
-  skyway_restart -A=your-cloud-account -i [instanceID] -t 02:00:00
+  skyway_restart -A your-cloud-account -i [instanceID] -t 02:00:00
   ```
-The instance ID is reported by the `skyway_list` command. You will be asked to confirm the allocation for the VM with the same VM type.
+The instance ID is reported by the `skyway_list` command. You will be asked to confirm the allocation for the VM with the same VM type. The walltime `-t` applies to the new session (default 30 minutes), and your balance must cover it. As with a new allocation, the instance shuts itself down when the walltime is reached.
 
 Expected behavior: The command returns without any error message. `skyway_list` shows the VM in the `running` status.
 
-### Cancel/terminate/cancel a job
+### Cancel/terminate a job
   ```
   skyway_cancel --account=your-cloud-account [job_name]
   ```
+  or, by instance ID,
+  ```
+  skyway_cancel --account=your-cloud-account -i [instanceID]
+  ```
 
-Expected behavior: The jobs (VMs) got terminated. When run `skyway_list` (step 3 above) the VM will not be present.
+Expected behavior: The jobs (VMs) got terminated. When you run `skyway_list` the VM will not be present.
 
 Note that when a VM is terminated, all the data on the VM is erased. The user should transfer the intermediate output to a cloud storage space or to local storage.
 
+Both running and stopped instances can be cancelled. Cancelling a stopped instance does not add any cost to your usage.
+
+### Check usage and balance
+
+  ```
+  skyway_usage --account=your-cloud-account -u [user-name]
+  ```
+The output shows your allocation (budget), the usage of completed sessions, the cost of instances that are still running, and the remaining balance. Add `--byjob` to see the cost of each job.
+
+The usage of a session is recorded when it ends. A session that ends through `skyway_stop` or `skyway_cancel` is recorded with its actual cost right away. A session that ends by itself (the walltime is reached, or the batch job finishes) is first charged for the full walltime and corrected later by the Skyway admins.
+
 ## Interactive and batch jobs
 
-Skyway support interactive and batch jobs submitted from the Midway3 login nodes in a similar fashion to Slurm jobs.
+Skyway supports interactive and batch jobs submitted from the Midway3 login nodes in a similar fashion to Slurm jobs.
 The following steps are for launching interactive and batch jobs.
 
 ### Submit an interactive job
 
   ```
-  skyway_interative --account=your-cloud-account --constraint=t1 --time=01:00:00
+  skyway_interactive --account=your-cloud-account --constraint=t1 --time=01:00:00
   ```
   For a GPU instance, use
   ```
-  skyway_interative --account=your-cloud-account --constraint=g5 -t 00:30:00
+  skyway_interactive --account=your-cloud-account --constraint=g5 -t 00:30:00
   ```
 
 Expected behavior: the user lands on a compute node or a VM on a separate terminal.
 
 ### Submit a batch job
 
-A sample job script `job_script.sh` is given as bellow
+A sample job script `job_script.sh` is given below
 
   ```
   #!/bin/sh
@@ -193,6 +210,13 @@ To submit the job, use the `skyway_batch` command
   ```
   skyway_batch job_script.sh
   ```
+
+By default `skyway_batch` starts the job script on the instance in the background and returns right away, so you can log out of the login node while the job runs. To wait until the job script finishes before the command returns, use
+  ```
+  skyway_batch --wait job_script.sh
+  ```
+
+To boot the instance from a custom image instead of the default image of the account, use `-i [image-id]`.
 
 When the job script finishes, the instance is stopped right away, so the unused part of the walltime is not charged. Likewise, if the job is terminated due to the time limit, the instance is stopped. In both cases the data on the instance is preserved: you can find the instance ID with the `skyway_list` command and restart it to back up the data.
 
