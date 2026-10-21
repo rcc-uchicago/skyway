@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 # Check that the Vertex AI SDKs in the image work with the VM's credentials
 import importlib.metadata as md
 for pkg in ['google-genai', 'google-auth', 'google-cloud-aiplatform', 'google-cloud-storage']:

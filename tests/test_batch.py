@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for skyway_batch, in particular for releasing the instance as soon
 as the job script finishes instead of letting it run to the end of the

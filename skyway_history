@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
 """
 skyway_history - Show per-job usage history, amend missing PKL entries, and
 repair costs left at their launch-time projection.

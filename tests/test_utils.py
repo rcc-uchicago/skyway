@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for the SSH helpers in skyway.utils.
 Nothing here talks to a cloud provider: the SSH command line is swapped for a

@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for the GCP backend.
 All cloud API calls are mocked — no credentials or live instances needed.

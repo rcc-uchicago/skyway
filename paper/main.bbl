@@ -1,0 +1,115 @@
+\begin{thebibliography}{10}
+\expandafter\ifx\csname url\endcsname\relax
+  \def\url#1{\texttt{#1}}\fi
+\expandafter\ifx\csname urlprefix\endcsname\relax\def\urlprefix{URL }\fi
+\expandafter\ifx\csname href\endcsname\relax
+  \def\href#1#2{#2} \def\path#1{#1}\fi
+
+\bibitem{Marathe2013}
+A.~Marathe, R.~Harris, D.~K. Lowenthal, B.~R. {de Supinski}, B.~Rountree,
+  M.~Schulz, X.~Yuan, A comparative study of high-performance computing on the
+  cloud, in: Proceedings of the 22nd International Symposium on
+  High-Performance Parallel and Distributed Computing (HPDC '13), ACM, 2013,
+  pp. 239--250.
+
+\bibitem{ParallelCluster}
+\href{https://aws.amazon.com/hpc/parallelcluster/}{{AWS ParallelCluster}},
+  accessed October 2026.
+\newline\urlprefix\url{https://aws.amazon.com/hpc/parallelcluster/}
+
+\bibitem{CycleCloud}
+\href{https://azure.microsoft.com/products/cyclecloud}{{Azure CycleCloud}},
+  accessed October 2026.
+\newline\urlprefix\url{https://azure.microsoft.com/products/cyclecloud}
+
+\bibitem{CloudBank2021}
+M.~Norman, et~al., {CloudBank}: Managed services to simplify cloud access for
+  computer science research and education, in: Practice and Experience in
+  Advanced Research Computing 2021: Evolution Across All Dimensions (PEARC
+  '21), ACM, 2021.
+\newblock \href {https://doi.org/10.1145/3437359.3465586}
+  {\path{doi:10.1145/3437359.3465586}}.
+
+\bibitem{STRIDES}
+\href{https://cloud.nih.gov}{{NIH STRIDES} initiative}, accessed October 2026.
+\newline\urlprefix\url{https://cloud.nih.gov}
+
+\bibitem{OpenStack}
+\href{https://www.openstack.org}{{OpenStack}}, accessed October 2026.
+\newline\urlprefix\url{https://www.openstack.org}
+
+\bibitem{Yuxing2021}
+Y.~Peng, J.~Skone, C.~Christ, H.~Runesha, {Skyway}: A seamless solution for
+  bursting workloads from on-premises {HPC} clusters to commercial clouds, in:
+  Practice and Experience in Advanced Research Computing 2021: Evolution Across
+  All Dimensions, ACM, 2021, article 46.
+\newblock \href {https://doi.org/10.1145/3437359.3465607}
+  {\path{doi:10.1145/3437359.3465607}}.
+
+\bibitem{SkyPilot2023}
+Z.~Yang, Z.~Wu, M.~Luo, W.-L. Chiang, R.~Bhardwaj, W.~Kwon, S.~Zhuang, F.~S.
+  Luan, G.~Mittal, S.~Shenker, I.~Stoica, {SkyPilot}: An intercloud broker for
+  sky computing, in: 20th USENIX Symposium on Networked Systems Design and
+  Implementation (NSDI 23), USENIX Association, 2023, pp. 437--455.
+
+\bibitem{Skypilot}
+\href{https://github.com/skypilot-org/skypilot}{{SkyPilot}}, version 0.10.3,
+  accessed October 2026.
+\newline\urlprefix\url{https://github.com/skypilot-org/skypilot}
+
+\bibitem{ApacheLibcloud}
+\href{https://libcloud.apache.org}{{Apache Libcloud}}, version 3.9.0, accessed
+  October 2026.
+\newline\urlprefix\url{https://libcloud.apache.org}
+
+\bibitem{Slurm2003}
+A.~B. Yoo, M.~A. Jette, M.~Grondona, {SLURM}: Simple {Linux} utility for
+  resource management, in: Job Scheduling Strategies for Parallel Processing
+  (JSSPP 2003), Vol. 2862 of Lecture Notes in Computer Science, Springer, 2003,
+  pp. 44--60.
+\newblock \href {https://doi.org/10.1007/10968987_3}
+  {\path{doi:10.1007/10968987_3}}.
+
+\bibitem{Mithril}
+\href{https://docs.mithril.ai/}{{Mithril}}, accessed January 2026.
+\newline\urlprefix\url{https://docs.mithril.ai/}
+
+\bibitem{ACCESS2023}
+T.~J. Boerner, S.~Deems, T.~R. Furlani, S.~L. Knuth, J.~Towns, {ACCESS}:
+  Advancing innovation: {NSF}'s advanced cyberinfrastructure coordination
+  ecosystem: Services \& support, in: Practice and Experience in Advanced
+  Research Computing 2023: Computing for the Common Good (PEARC '23), ACM,
+  2023, pp. 173--176.
+\newblock \href {https://doi.org/10.1145/3569951.3597559}
+  {\path{doi:10.1145/3569951.3597559}}.
+
+\bibitem{pandas2010}
+W.~McKinney, Data structures for statistical computing in {Python}, in:
+  Proceedings of the 9th Python in Science Conference, 2010, pp. 56--61.
+\newblock \href {https://doi.org/10.25080/Majora-92bf1922-00a}
+  {\path{doi:10.25080/Majora-92bf1922-00a}}.
+
+\bibitem{Streamlit}
+\href{https://streamlit.io}{{Streamlit}}, accessed October 2026.
+\newline\urlprefix\url{https://streamlit.io}
+
+\bibitem{ORCA2022}
+F.~Neese, Software update: The {ORCA} program system---version 5.0, WIREs
+  Computational Molecular Science 12~(1) (2022) e1606.
+\newblock \href {https://doi.org/10.1002/wcms.1606}
+  {\path{doi:10.1002/wcms.1606}}.
+
+\bibitem{WEST2015}
+M.~Govoni, G.~Galli, Large scale {GW} calculations, Journal of Chemical Theory
+  and Computation 11 (2015) 2680--2696.
+\newblock \href {https://doi.org/10.1021/ct500958p}
+  {\path{doi:10.1021/ct500958p}}.
+
+\bibitem{WEST2026}
+V.~Yu, S.~Chen, Y.~Jin, V.~Somjit, S.~Villani, J.~Zhan, M.~Govoni, G.~Galli,
+  The {WEST} code for large-scale excited-state materials simulations, The
+  Journal of Chemical Physics 165 (2026) 142501.
+\newblock \href {https://doi.org/10.1063/5.0349651}
+  {\path{doi:10.1063/5.0349651}}.
+
+\end{thebibliography}
