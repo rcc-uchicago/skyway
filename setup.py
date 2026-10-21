@@ -8,7 +8,7 @@ setup(name='skyway',
     url='https://github.com/ndtrung81/skyway',
     author='Trung Nguyen',
     author_email='ndactrung@gmail.com',
-    license='GPL',
+    license='BSD-3-Clause',
     packages=['skyway'],
     entry_points = {
         "console_scripts": [

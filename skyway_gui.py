@@ -313,4 +313,4 @@ if __name__ == "__main__":
 
         #st.markdown("#### Usage statistics")
 
-    st.markdown("""Skyway v2.0, Copyright 2022-2025, UChicago Research Computing Center""")
+    st.markdown("""Skyway v2.0, Copyright 2019-2026 Research Computing Center, University of Chicago""")

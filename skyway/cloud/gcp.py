@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # pip install apache-libcloud cryptography paramiko
@@ -13,12 +13,13 @@ import io
 import logging
 import os
 import random
+import signal
 import subprocess
 from tabulate import tabulate
 import time
 import traceback
 
-from .core import Cloud
+from .core import Cloud, parse_walltime, walltime_boot_script, is_capacity_error
 from .. import utils
 
 from colorama import Fore
@@ -54,7 +55,8 @@ class GCP(Cloud):
         if not os.path.isfile(self.keyfile):
             raise Exception(f"The key file {self.keyfile} is not found.")
 
-        self.usage_history = f"{account_path}usage-{account}.pkl"
+        _hist_dir = self.account.get('usage_history_path') or account_path
+        self.usage_history = os.path.join(_hist_dir, f"usage-{account}.pkl")
 
         # load cloud.yaml under $SKYWAYROOT/etc/
         cloud_path = os.environ['SKYWAYROOT'] + '/etc/'
@@ -66,6 +68,8 @@ class GCP(Cloud):
         self.account_name = account
         self.onpremises = False
         self.post_boot_script = self.account.get('post_boot_script', "")
+        # raw Compute Engine payloads, keyed by instance ID; see get_raw_instance()
+        self._raw_instance_cache = {}
 
         ComputeEngine = get_driver(Provider.GCE)
         try:
@@ -210,6 +214,66 @@ class GCP(Cloud):
         return sorted(loc.name for loc in locations if loc.name.startswith(region_prefix))
 
     # -------------------------------------------------------------------------
+    # Network helpers
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _region_of(zone):
+        """us-central1-b -> us-central1"""
+        return '-'.join(zone.split('-')[:-1])
+
+    @staticmethod
+    def _tail(url):
+        """Last path component of a GCE self-link, or None."""
+        return url.rstrip('/').split('/')[-1] if url else None
+
+    def resolve_subnetwork(self, network, zone, subnets):
+        """Return the subnetwork of `network` that serves `zone`, or None.
+
+        Subnetworks are regional and carry arbitrary names, so they cannot be
+        looked up by zone name. On an auto-mode VPC every region has exactly
+        one same-named subnet and GCE fills it in for us, so None is a fine
+        answer; on a custom-mode VPC GCE rejects the instance outright unless
+        we name the subnet, so a miss there is a configuration error.
+        """
+        if network is None:
+            # vpc_name matched nothing; libcloud falls back to the 'default'
+            # network, so leave the subnet to GCE rather than guess one that
+            # may well belong to a different VPC.
+            return None
+
+        region = self._region_of(zone)
+        net_link = network.extra.get('selfLink')
+
+        candidates = [sub for sub in subnets
+                      if self._tail(sub.extra.get('region')) == region
+                      and sub.extra.get('network') == net_link]
+
+        # An account may pin a subnet by name when its VPC has several per region.
+        wanted = self.account.get('subnet_name')
+        if wanted:
+            match = next((sub for sub in candidates if sub.name == wanted), None)
+            if match is None:
+                raise Exception(f"Subnet '{wanted}' is not defined in region {region} "
+                                f"of network '{network.name}'.")
+            return match
+
+        if len(candidates) > 1:
+            # Deterministic pick, so repeated allocations land on the same subnet.
+            candidates.sort(key=lambda sub: sub.name)
+
+        if candidates:
+            return candidates[0]
+
+        if getattr(network, 'mode', None) == 'auto':
+            return None
+
+        raise Exception(
+            f"Network '{network.name}' in project {self.project_id} has no "
+            f"subnet in region {region} (zone {zone}). Point 'location' in the account "
+            f"config at a zone the network covers, or add a subnet there.")
+
+    # -------------------------------------------------------------------------
     # TPU private helpers
     # -------------------------------------------------------------------------
 
@@ -245,11 +309,16 @@ class GCP(Cloud):
         node.accelerator_type = node_cfg['tpu-type']
         node.runtime_version = node_cfg['tpu-runtime']
         vpc_name = self.account.get('vpc_name', 'vpc1')
-        region = '-'.join(zone.split('-')[:-1])  # e.g. us-central1-f -> us-central1
+        region = self._region_of(zone)  # e.g. us-central1-f -> us-central1
+        networks = self.driver.ex_list_networks()
+        network = next((net for net in networks if net.name == vpc_name), None)
+        # The subnet is not necessarily named after the VPC; look it up.
+        subnet = self.resolve_subnetwork(network, zone, self.driver.ex_list_subnetworks('all'))
+        subnet_name = subnet.name if subnet is not None else vpc_name
         network_config = tpu_v2.NetworkConfig()
         network_config.enable_external_ips = True
         network_config.network = f"projects/{self.project_id}/global/networks/{vpc_name}"
-        network_config.subnetwork = f"projects/{self.project_id}/regions/{region}/subnetworks/{vpc_name}"
+        network_config.subnetwork = f"projects/{self.project_id}/regions/{region}/subnetworks/{subnet_name}"
         node.network_config = network_config
         node.metadata = {'ssh-keys': ssh_key_metadata}
         node.labels = {'user': user_name, 'node_name': node_name}
@@ -282,6 +351,60 @@ class GCP(Cloud):
         return list(self.tpu_client.list_nodes(request=tpu_v2.ListNodesRequest(parent=parent)))
 
     # -------------------------------------------------------------------------
+
+    def get_raw_instance(self, node):
+        """
+        Return the Compute Engine API representation of a node as a dict.
+
+        libcloud's GCE driver does not map lastStartTimestamp or
+        lastStopTimestamp into node.extra, so an instance that was stopped and
+        started again still looks like it has been running since
+        creationTimestamp. Returns {} if the lookup fails.
+        """
+        if node.id in self._raw_instance_cache:
+            return self._raw_instance_cache[node.id]
+        obj = {}
+        try:
+            self_link = node.extra.get('selfLink')
+            if self_link:
+                path = self_link.split('/projects/' + str(self.driver.project), 1)[-1]
+                obj = self.driver.connection.request(path).object or {}
+        except Exception as e:
+            print(f"WARNING: could not read start/stop times for {node.name}: {e}")
+        self._raw_instance_cache[node.id] = obj
+        return obj
+
+    def get_session_start_time(self, node):
+        """
+        When the node's current session began, as a timezone-aware datetime.
+
+        This is lastStartTimestamp when the API reports one, and
+        creationTimestamp for an instance that has never been restarted. Using
+        creationTimestamp unconditionally bills every hour the instance spent
+        stopped between sessions.
+        """
+        ts = (self.get_raw_instance(node).get('lastStartTimestamp')
+              or node.extra.get('creationTimestamp'))
+        if not ts:
+            return None
+        return datetime.strptime(ts, '%Y-%m-%dT%H:%M:%S.%f%z')
+
+    def get_last_stop_time(self, node):
+        """
+        When a stopped node last stopped (lastStopTimestamp), or None if the
+        node is still running or the field is absent.
+        """
+        if node.state not in ('terminated', 'stopped'):
+            return None
+        ts = self.get_raw_instance(node).get('lastStopTimestamp')
+        if not ts:
+            return None
+        for fmt in ('%Y-%m-%dT%H:%M:%S.%f%z', '%Y-%m-%dT%H:%M:%S%z'):
+            try:
+                return datetime.strptime(ts, fmt)
+            except ValueError:
+                continue
+        return None
 
     def get_group_members(self):
         """
@@ -321,10 +444,13 @@ class GCP(Cloud):
                     # finds the first row with instance ID to find its start time
                     df_node = df.loc[df['InstanceID'] == node.id]
                     if df_node.empty:
-                        continue
-                    first_found_idx = df_node.index[0]
-                    start_time = pd.to_datetime(df.loc[first_found_idx, 'Start'], format='%Y-%m-%dT%H:%M:%S.%f%z')
-                    running_time = current_time - start_time #creation_time
+                        # instance not in PKL (launched outside Skyway or missing entry);
+                        # fall back to the API creation time so it still appears in the list
+                        start_time = creation_time
+                    else:
+                        first_found_idx = df_node.index[0]
+                        start_time = pd.to_datetime(df.loc[first_found_idx, 'Start'], format='%Y-%m-%dT%H:%M:%S.%f%z')
+                    running_time = current_time - start_time
                 else:
                     df_node = df.loc[df['InstanceID'] == node.id]
                     if df_node.empty == False:
@@ -357,9 +483,10 @@ class GCP(Cloud):
                 if state_str == 'running':
                     df_node = df.loc[df['InstanceID'] == tpu_node.name]
                     if df_node.empty:
-                        continue
-                    first_found_idx = df_node.index[0]
-                    start_time = pd.to_datetime(df.loc[first_found_idx, 'Start'], format='%Y-%m-%dT%H:%M:%S.%f%z')
+                        start_time = tpu_node.create_time
+                    else:
+                        first_found_idx = df_node.index[0]
+                        start_time = pd.to_datetime(df.loc[first_found_idx, 'Start'], format='%Y-%m-%dT%H:%M:%S.%f%z')
                     running_time = current_time - start_time
                 else:
                     df_node = df.loc[df['InstanceID'] == tpu_node.name]
@@ -385,6 +512,77 @@ class GCP(Cloud):
             print("", file=output_str)
         return nodes, output_str
 
+    def _cleanup_interrupted_create(self, node_name, is_tpu, state):
+        """
+        Delete an instance whose creation was interrupted (Ctrl-C) before the
+        walltime shutdown was armed over SSH, and close its usage row.
+
+        create_node() blocks until GCE finishes the insert, so an interrupt
+        there leaves no handle even though the instance exists; look it up by
+        name. Job names are user-chosen and may collide with an existing
+        instance, so only delete one created after this attempt started.
+        """
+        zone = state.get('zone')
+        if zone is None:
+            return
+        # a second Ctrl-C must not abandon the cleanup halfway
+        previous_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            print(f"\nInterrupted: deleting {node_name} so it does not run without a walltime timer, please wait ...")
+            try:
+                node = state.get('node')
+                if node is None:
+                    node, created = self._find_interrupted_node(node_name, zone, is_tpu)
+                    if node is None:
+                        print(f"No instance {node_name} was created in {zone}.")
+                        return
+                    if created < state['attempt_start'] - timedelta(minutes=2):
+                        print(f"{node_name} in {zone} predates this command; leaving it alone.")
+                        return
+                if is_tpu:
+                    self._destroy_tpu_node(node_name, zone)
+                else:
+                    self.driver.destroy_node(node)
+                print(f"Deleted {node_name}.")
+            except Exception as e:
+                print(f"WARNING: could not delete {node_name} in {zone}: {e}\n"
+                      f"         Run 'skyway_list' and 'skyway_cancel' on it now.")
+                return
+
+            if 'node_id' in state:
+                try:
+                    df = pd.read_pickle(self.usage_history)
+                    idx = self._find_session_row(df, state['node_id'], state['session_start'])
+                    if idx is not None:
+                        self._close_usage_row(df, idx, datetime.now(timezone.utc), state['unit_price'])
+                        df.to_pickle(self.usage_history)
+                except Exception as e:
+                    print(f"WARNING: could not close the usage row for {node_name}: {e}")
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+
+    def _find_interrupted_node(self, node_name, zone, is_tpu, attempts=3):
+        """Return (node, creation time) for node_name in zone, or (None, None)."""
+        for attempt in range(attempts):
+            try:
+                if is_tpu:
+                    node = self.tpu_client.get_node(name=f"{self._tpu_parent(zone)}/nodes/{node_name}")
+                    return node, node.create_time
+                node = self.driver.ex_get_node(node_name, zone)
+                created = datetime.strptime(node.extra['creationTimestamp'], '%Y-%m-%dT%H:%M:%S.%f%z')
+                return node, created
+            except Exception as e:
+                not_found = isinstance(e, libcloud.common.google.ResourceNotFoundError)
+                if is_tpu:
+                    from google.api_core import exceptions as gapi_exc
+                    not_found = isinstance(e, gapi_exc.NotFound)
+                if not not_found:
+                    raise
+            # the insert may not be visible yet right after the request
+            if attempt < attempts - 1:
+                time.sleep(5)
+        return None, None
+
     def create_nodes(self, node_type: str, node_names = [], interactive = False, need_confirmation = True, walltime = None, image_id = "", location = ""):
         """Member function: create_compute
         Create a group of compute instances(nodes, servers, virtual-machines
@@ -395,6 +593,7 @@ class GCP(Cloud):
 
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
+        self.capacity_exhausted = False
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -415,9 +614,7 @@ class GCP(Cloud):
             walltime_str = "00:30:00"
         else:
             walltime_str = walltime
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second / 60)
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
         projected_cost = unit_price * walltime_hours
 
         if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -455,7 +652,7 @@ class GCP(Cloud):
 
         networks = self.driver.ex_list_networks()
         network = next((net for net in networks if net.name == vpc_name), None)
-        subnets = self.driver.ex_list_subnetworks()
+        subnets = self.driver.ex_list_subnetworks('all')
 
         for node_name in node_names:
             gpu_type = None
@@ -476,157 +673,186 @@ class GCP(Cloud):
             public_key_from_pem = p.stdout.split(' ')[1].strip()
             user_name_pub_key = f"{user_name}:ssh-rsa {public_key_from_pem}"
 
-            # Phase 1: create node, retrying other US zones on failure
-            node_obj = None      # libcloud Node (GCE) or tpu_v2.Node (TPU)
-            node_id = None
-            node_size = None
-            creation_time_str = None
-            host = None
-            used_zone = None
-            zones_to_try = [preferred_zone]
+            # Everything up to the SSH shutdown call runs with no walltime timer
+            # armed from the client side; on Ctrl-C delete what was created.
+            interrupt_state = {}
+            try:
+                # Phase 1: create node, retrying other US zones on failure
+                node_obj = None      # libcloud Node (GCE) or tpu_v2.Node (TPU)
+                node_id = None
+                node_size = None
+                creation_time_str = None
+                host = None
+                used_zone = None
+                capacity_hit = False  # some zone was out of stock
+                zones_to_try = [preferred_zone]
 
-            for zone_idx, zone in enumerate(zones_to_try):
-                created_node = None   # GCE only
-                created_tpu = None    # TPU only
-                try:
-                    if _is_tpu:
-                        created_tpu = self._create_tpu_node(
-                            node_name, node_cfg, zone, user_name, user_name_pub_key)
-                        host = self._get_tpu_external_ip(created_tpu)
-                        if host is None:
-                            raise RuntimeError(f"TPU VM {node_name} has no external IP; enable external IPs in the network config.")
-                        node_obj = created_tpu
-                        node_id = created_tpu.name
-                        node_size = node_cfg['tpu-type']
-                        creation_time_str = created_tpu.create_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
-                    else:
-                        subnet = next((sub for sub in subnets if sub.name == zone), None)
-                        boot_disk_type = node_cfg.get('boot_disk_type', 'pd-standard')
-                        created_node = self.driver.create_node(node_name,
-                                                        size=node_cfg['name'],
-                                                        image=vm_image,
-                                                        location=zone,
-                                                        ex_network=network,
-                                                        ex_subnetwork=subnet,
-                                                        ex_service_accounts=[{
-                                                            'email': self.account['service_account'],
-                                                            'scopes': scopes
-                                                        }],
-                                                        ex_labels={'goog-ec-src': 'vm_add-gcloud', 'node_name': node_name, 'user': user_name},
-                                                        ex_preemptible=preemptible,
-                                                        ex_accelerator_type=gpu_type,
-                                                        ex_accelerator_count=gpu_count,
-                                                        ex_on_host_maintenance='TERMINATE',
-                                                        ex_tags=tags,
-                                                        ex_metadata={'ssh-keys': user_name_pub_key},
-                                                        ex_disk_type=boot_disk_type)
-                        running = self.driver.wait_until_running([created_node])
-                        node_obj, _ = running[0]
-                        node_id = node_obj.id
-                        node_size = node_obj.size
-                        creation_time_str = node_obj.extra.get('creationTimestamp')
-                        host = node_obj.public_ips[0]
-
-                    used_zone = zone
-                    if zone != preferred_zone:
-                        print(f"  (using fallback zone: {zone})")
-                    break
-                except libcloud.common.google.ResourceNotFoundError as e:
-                    if getattr(e, 'value', {}).get('reason') != 'notFound':
-                        print(f'Zone {zone}: resource not found ({e})')
-                except libcloud.common.google.GoogleBaseError as e:
-                    print(f'Zone {zone}: Google Cloud error ({e})')
-                except Exception as e:
+                for zone_idx, zone in enumerate(zones_to_try):
+                    created_node = None   # GCE only
+                    created_tpu = None    # TPU only
+                    interrupt_state.update(zone=zone, attempt_start=datetime.now(timezone.utc))
                     try:
-                        from google.api_core import exceptions as gapi_exc
-                        if isinstance(e, gapi_exc.GoogleAPICallError):
-                            instance_type = node_cfg.get('tpu-type') if _is_tpu else node_cfg.get('name', node_type)
-                            #print(f'- Zone {zone}: {instance_type} is not available.')
+                        if _is_tpu:
+                            created_tpu = self._create_tpu_node(
+                                node_name, node_cfg, zone, user_name, user_name_pub_key)
+                            host = self._get_tpu_external_ip(created_tpu)
+                            if host is None:
+                                raise RuntimeError(f"TPU VM {node_name} has no external IP; enable external IPs in the network config.")
+                            node_obj = created_tpu
+                            node_id = created_tpu.name
+                            node_size = node_cfg['tpu-type']
+                            creation_time_str = created_tpu.create_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                         else:
+                            subnet = self.resolve_subnetwork(network, zone, subnets)
+                            boot_disk_type = node_cfg.get('boot_disk_type', 'pd-standard')
+                            created_node = self.driver.create_node(node_name,
+                                                            size=node_cfg['name'],
+                                                            image=vm_image,
+                                                            location=zone,
+                                                            ex_network=network,
+                                                            ex_subnetwork=subnet,
+                                                            ex_service_accounts=[{
+                                                                'email': self.account['service_account'],
+                                                                'scopes': scopes
+                                                            }],
+                                                            ex_labels={'goog-ec-src': 'vm_add-gcloud', 'node_name': node_name, 'user': user_name},
+                                                            ex_preemptible=preemptible,
+                                                            ex_accelerator_type=gpu_type,
+                                                            ex_accelerator_count=gpu_count,
+                                                            ex_on_host_maintenance='TERMINATE',
+                                                            # GCE defaults automaticRestart to true: after a host
+                                                            # maintenance event it powers the VM back up, which
+                                                            # loses the in-guest walltime timer (systemd keeps
+                                                            # 'shutdown -P' state in /run) and records no usage
+                                                            # row, so the instance bills on unnoticed.
+                                                            ex_automatic_restart=False,
+                                                            ex_tags=tags,
+                                                            ex_metadata={'ssh-keys': user_name_pub_key,
+                                                                         'startup-script': walltime_boot_script(walltime_in_minutes)},
+                                                            ex_disk_type=boot_disk_type)
+                            running = self.driver.wait_until_running([created_node])
+                            node_obj, _ = running[0]
+                            node_id = node_obj.id
+                            node_size = node_obj.size
+                            creation_time_str = node_obj.extra.get('creationTimestamp')
+                            host = node_obj.public_ips[0]
+
+                        used_zone = zone
+                        interrupt_state['node'] = node_obj
+                        if zone != preferred_zone:
+                            print(f"  (using fallback zone: {zone})")
+                        break
+                    except libcloud.common.google.ResourceNotFoundError as e:
+                        if getattr(e, 'value', {}).get('reason') != 'notFound':
+                            print(f'Zone {zone}: resource not found ({e})')
+                    except libcloud.common.google.GoogleBaseError as e:
+                        # a stockout is expected in many zones during the scan:
+                        # summarized once below instead of printed per zone
+                        if is_capacity_error(e):
+                            capacity_hit = True
+                        else:
+                            print(f'Zone {zone}: Google Cloud error ({e})')
+                    except Exception as e:
+                        try:
+                            from google.api_core import exceptions as gapi_exc
+                            if is_capacity_error(e):
+                                capacity_hit = True
+                            elif isinstance(e, gapi_exc.GoogleAPICallError):
+                                instance_type = node_cfg.get('tpu-type') if _is_tpu else node_cfg.get('name', node_type)
+                                #print(f'- Zone {zone}: {instance_type} is not available.')
+                            else:
+                                print(f'Zone {zone}: {e}')
+                                traceback.print_exc()
+                        except ImportError:
                             print(f'Zone {zone}: {e}')
                             traceback.print_exc()
-                    except ImportError:
-                        print(f'Zone {zone}: {e}')
-                        traceback.print_exc()
-                finally:
-                    if node_obj is None:
-                        if created_tpu is not None:
-                            try:
-                                self._destroy_tpu_node(node_name, zone)
-                            except Exception:
-                                pass
-                        elif created_node is not None:
-                            try:
-                                self.driver.destroy_node(created_node)
-                            except Exception:
-                                pass
+                    finally:
+                        if node_obj is None:
+                            if created_tpu is not None:
+                                try:
+                                    self._destroy_tpu_node(node_name, zone)
+                                except Exception:
+                                    pass
+                            elif created_node is not None:
+                                try:
+                                    self.driver.destroy_node(created_node)
+                                except Exception:
+                                    pass
 
-                # lazily fetch fallback zones on the first failure
-                if zone_idx == 0 and node_obj is None:
-                    fallbacks = [z for z in self.get_locations() if z != preferred_zone]
-                    zones_to_try.extend(fallbacks)
-                    #print(f"  Retry in other US zones:")
+                    # lazily fetch fallback zones on the first failure
+                    if zone_idx == 0 and node_obj is None:
+                        fallbacks = [z for z in self.get_locations() if z != preferred_zone]
+                        zones_to_try.extend(fallbacks)
+                        #print(f"  Retry in other US zones:")
 
-            if node_obj is None:
-                print(f"Failed to create {node_name} in any available US zone.")
-                continue
+                if node_obj is None:
+                    print(f"Failed to create {node_name} in any available US zone.")
+                    if capacity_hit:
+                        print(f"  {node_type} is out of capacity in the zones that offer it.")
+                        self.capacity_exhausted = True
+                    continue
 
-            # Phase 2: record, schedule shutdown, post-boot
-            creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
-            nodes[node_name] = [node_size, creation_time_str, host]
+                # Phase 2: record, schedule shutdown, post-boot
+                creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
+                nodes[node_name] = [node_size, creation_time_str, host]
 
-            print(f'\n✓ Created instance: {node_name} in {used_zone}\n')
+                print(f'\n✓ Created instance: {node_name} in {used_zone}\n')
 
-            user_name = os.environ['USER']
+                user_name = os.environ['USER']
 
-            running_time = timedelta(hours=pt.hour, minutes=pt.minute, seconds=pt.second)
-            instance_unit_cost = self.get_unit_price_instance(node_obj)
-            projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-            usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-            end_time = creation_time + running_time
-            end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
+                running_time = timedelta(hours=walltime_hours)
+                instance_unit_cost = self.get_unit_price_instance(node_obj)
+                projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
+                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
+                end_time = creation_time + running_time
+                end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
-            data = [user_name, node_id, node_size,
-                    creation_time_str, end_time_str, projected_running_cost, remaining_balance]
+                data = [user_name, node_id, node_size,
+                        creation_time_str, end_time_str, projected_running_cost, remaining_balance]
 
-            if os.path.isfile(self.usage_history):
-                df = pd.read_pickle(self.usage_history)
-            else:
-                df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
-
-            df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-            df.to_pickle(self.usage_history)
-
-            print("✓ Preparing the instance...")
-            time.sleep(30)
-            try:
-                utils.ssh_until_success(
-                    host,
-                    user_name,
-                    self.my_ssh_private_key,
-                    f"sudo shutdown -P +{walltime_in_minutes}",
-                )
-            except RuntimeError as e:
-                print(f"SSH setup failed for {node_name}: {str(e)}. Terminating instance to avoid unbounded charges.")
-                if _is_tpu:
-                    try:
-                        self._destroy_tpu_node(node_name, used_zone)
-                    except Exception:
-                        pass
+                if os.path.isfile(self.usage_history):
+                    df = pd.read_pickle(self.usage_history)
                 else:
-                    try:
-                        self.driver.destroy_node(node_obj)
-                    except Exception:
-                        pass
-                nodes.pop(node_name, None)
-                traceback.print_exc()
-                continue
+                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+
+                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                df.to_pickle(self.usage_history)
+                interrupt_state.update(node_id=node_id, session_start=creation_time,
+                                       unit_price=instance_unit_cost)
+
+                print("✓ Preparing the instance...")
+                time.sleep(30)
+                try:
+                    utils.ssh_until_success(
+                        host,
+                        user_name,
+                        self.my_ssh_private_key,
+                        f"sudo shutdown -P +{walltime_in_minutes}",
+                    )
+                except RuntimeError as e:
+                    print(f"SSH setup failed for {node_name}: {str(e)}. Terminating instance to avoid unbounded charges.")
+                    if _is_tpu:
+                        try:
+                            self._destroy_tpu_node(node_name, used_zone)
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            self.driver.destroy_node(node_obj)
+                        except Exception:
+                            pass
+                    nodes.pop(node_name, None)
+                    traceback.print_exc()
+                    continue
+            except KeyboardInterrupt:
+                self._cleanup_interrupted_create(node_name, _is_tpu, interrupt_state)
+                raise
 
             if self.post_boot_script != "":
+                print("✓ Running the post boot script...")
                 script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
                 script_cmd = utils.script2cmd(script_file)
-                cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} '{script_cmd}' "
-                p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+                utils.run_post_boot_script(host, user_name, self.my_ssh_private_key, script_cmd)
 
             print("✓ To connect to the instance, run:")
             print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} or")
@@ -706,11 +932,13 @@ class GCP(Cloud):
                     print(f"Cannot stop an instance {node.name} created by other users")
                     continue
 
-                creation_time_str = node.extra.get('creationTimestamp')  # GCP
-                # Convert the creation time from string to datetime object
-                creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
+                # bill from the start of the current session, not from creation:
+                # an instance that was stopped and started again would otherwise
+                # be charged for every hour it sat stopped in between
+                session_start = self.get_session_start_time(node)
+                session_start_str = session_start.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 current_time = datetime.now(timezone.utc)
-                running_time = current_time - creation_time
+                running_time = current_time - session_start
                 instance_unit_cost = self.get_unit_price_instance(node)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
 
@@ -722,28 +950,27 @@ class GCP(Cloud):
                 self.driver.ex_stop_node(node)
 
                 # record the running time and cost
-                running_time = current_time - creation_time
-                instance_unit_cost = self.get_unit_price_instance(node)
-                running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
 
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
                 # store the record into the database
-                data = [node_user_name, node.id, node.size, creation_time_str, current_time_str, running_cost, remaining_balance]
+                data = [node_user_name, node.id, node.size, session_start_str, current_time_str, running_cost, remaining_balance]
 
                 if os.path.isfile(self.usage_history):
                     df = pd.read_pickle(self.usage_history)
                 else:
                     df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
 
-                if node.id not in df['InstanceID'].values:
+                # close the row for this session if one exists; a session
+                # started outside Skyway has none, and closing the newest
+                # older row instead would overwrite a correct, already-closed
+                # record and bill the gap between the two sessions
+                session_idx = self._find_session_row(df, node.id, session_start)
+                if session_idx is None:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    # since restart_nodes() prepends to the database with instance ID every time
-                    # finds the first row with instance ID to set the end time
-                    first_found_idx = df[df['InstanceID'] == node.id].index[0]
-                    df.loc[first_found_idx, 'End'] = current_time_str
+                    self._close_usage_row(df, session_idx, current_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
         if self.tpu_client is not None:
@@ -777,11 +1004,13 @@ class GCP(Cloud):
                     df = pd.read_pickle(self.usage_history)
                 else:
                     df = pd.DataFrame([], columns=['User', 'InstanceID', 'InstanceType', 'Start', 'End', 'Cost', 'Balance'])
-                if tpu_node.name not in df['InstanceID'].values:
+                # see the GCE branch above: only close a row belonging to this
+                # session, otherwise append a new one
+                session_idx = self._find_session_row(df, tpu_node.name, creation_time)
+                if session_idx is None:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    first_found_idx = df[df['InstanceID'] == tpu_node.name].index[0]
-                    df.loc[first_found_idx, 'End'] = current_time_str
+                    self._close_usage_row(df, session_idx, current_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
     def restart_nodes(self, IDs=[], node_names=[], need_confirmation=True, walltime = None):
@@ -799,8 +1028,7 @@ class GCP(Cloud):
             walltime_str = walltime
 
         # shutdown the instance after the walltime (in minutes)
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second/60)
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
 
         for node in self.driver.list_nodes():
             if node.state != "stopped":
@@ -812,13 +1040,19 @@ class GCP(Cloud):
                     print(f"Cannot restart an instance {node.name} created by other users")
                     continue
 
+                # record the last session before the budget check, so a stale
+                # projection does not count against the balance, and before the
+                # start, which replaces the timestamps that identify the session
+                self.close_previous_session(node, node.id,
+                                            self.get_unit_price_instance(node),
+                                            node.name)
+
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
                 running_cost = self.get_running_cost(verbose=False)
                 usage = usage + running_cost
                 remaining_balance = user_budget - usage
                 unit_price = self.get_unit_price_instance(node)
-                walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
                 projected_cost = unit_price * walltime_hours
 
                 if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -839,6 +1073,32 @@ class GCP(Cloud):
 
                 print(Fore.BLUE + f"Allocating an instance ...\n", end=" ")
 
+                # Instances created before automaticRestart was pinned off still
+                # carry GCE's default of true. Correct it here, while the node is
+                # stopped, so it cannot be silently powered back up later without
+                # a walltime timer or a usage row. Never leave on_host_maintenance
+                # unset: libcloud resets an omitted field to the GCE default,
+                # which would try to put MIGRATE on a GPU instance.
+                try:
+                    self.driver.ex_set_node_scheduling(
+                        node, on_host_maintenance='TERMINATE',
+                        automatic_restart=False)
+                except Exception as e:
+                    print(f"WARNING: could not disable automaticRestart for "
+                          f"{node.name}: {e}")
+
+                # GCE reruns the startup-script on every boot, so point it at
+                # this session's walltime; otherwise the creation walltime would
+                # be armed at boot and could race the SSH shutdown below.
+                try:
+                    items = node.extra.get('metadata', {}).get('items', [])
+                    metadata = {item['key']: item['value'] for item in items}
+                    metadata['startup-script'] = walltime_boot_script(walltime_in_minutes)
+                    self.driver.ex_set_node_metadata(node, metadata)
+                except Exception as e:
+                    print(f"WARNING: could not update the walltime startup-script for "
+                          f"{node.name}: {e}")
+
                 self.driver.ex_start_node(node)
 
                 running = self.driver.wait_until_running([node])
@@ -853,38 +1113,15 @@ class GCP(Cloud):
                 current_time = datetime.now(local_tz)
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
-                time.sleep(30)
-
-                # make sure to shutdown the instance after the walltime (in minutes)
-                host = node.public_ips[0]
-                utils.ssh_until_success(
-                    host,
-                    user_name,
-                    self.my_ssh_private_key,
-                    f"sudo shutdown -P +{walltime_in_minutes}",
-                )
-
-                # execute the post boot script on the VM
-                # need to install gcsfuse or nfs-utils on the VM (or having an image that has gcsfuse installed) to mount available storage
-                if self.post_boot_script != "":
-                    script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
-                    script_cmd = utils.script2cmd(script_file)
-                    cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} '{script_cmd}' "
-                    p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
-
-                print(f'\nInstance {node.name} is up.')
-                print("To connect to the instance, run:")
-                print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{node.public_ips[0]} or")
-                print(f"  skyway_connect --account={self.account_name} -J {node.name}")
-
-                running_time = timedelta(hours=pt.hour, minutes=pt.minute, seconds=pt.second)
+                running_time = timedelta(hours=walltime_hours)
                 instance_unit_cost = self.get_unit_price_instance(node)
                 projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
                 end_time = current_time + running_time
                 end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
-                # store the record into the database
+                # store the record into the database before SSH so the session
+                # is always recorded even if the SSH step fails
                 data = [user_name, node.id, node.size,
                         current_time_str, end_time_str, projected_running_cost, remaining_balance]
 
@@ -897,6 +1134,36 @@ class GCP(Cloud):
                 # meaning that there are duplicated instance IDs in the database (intentionally)
                 df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 df.to_pickle(self.usage_history)
+
+                time.sleep(30)
+
+                # make sure to shutdown the instance after the walltime (in minutes)
+                host = node.public_ips[0]
+                try:
+                    utils.ssh_until_success(
+                        host,
+                        user_name,
+                        self.my_ssh_private_key,
+                        f"sudo shutdown -P +{walltime_in_minutes}",
+                    )
+                except RuntimeError as e:
+                    self._abort_restart_session(
+                        df, unit_price, node.name, str(e),
+                        lambda: self.driver.ex_stop_node(node))
+                    traceback.print_exc()
+                    continue
+
+                # execute the post boot script on the VM
+                # need to install gcsfuse or nfs-utils on the VM (or having an image that has gcsfuse installed) to mount available storage
+                if self.post_boot_script != "":
+                    script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
+                    script_cmd = utils.script2cmd(script_file)
+                    utils.run_post_boot_script(host, user_name, self.my_ssh_private_key, script_cmd)
+
+                print(f'\nInstance {node.name} is up.')
+                print("To connect to the instance, run:")
+                print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{node.public_ips[0]} or")
+                print(f"  skyway_connect --account={self.account_name} -J {node.name}")
 
         if self.tpu_client is not None:
             for tpu_node in self._list_tpu_nodes():
@@ -916,7 +1183,6 @@ class GCP(Cloud):
                 usage = usage + running_cost
                 remaining_balance = user_budget - usage
                 unit_price = self.get_unit_price_instance(tpu_node)
-                walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
                 projected_cost = unit_price * walltime_hours
 
                 if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -940,21 +1206,28 @@ class GCP(Cloud):
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 time.sleep(30)
                 host = self._get_tpu_external_ip(refreshed_tpu)
-                utils.ssh_until_success(
-                    host,
-                    user_name,
-                    self.my_ssh_private_key,
-                    f"sudo shutdown -P +{walltime_in_minutes}",
-                )
+                try:
+                    utils.ssh_until_success(
+                        host,
+                        user_name,
+                        self.my_ssh_private_key,
+                        f"sudo shutdown -P +{walltime_in_minutes}",
+                    )
+                except RuntimeError as e:
+                    # No usage row yet on this path -- it is written below.
+                    self._abort_restart_session(
+                        None, unit_price, short_name, str(e),
+                        lambda: self._stop_tpu_node(short_name, tpu_zone))
+                    traceback.print_exc()
+                    continue
                 if self.post_boot_script != "":
                     script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
                     script_cmd = utils.script2cmd(script_file)
-                    cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} '{script_cmd}' "
-                    p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+                    utils.run_post_boot_script(host, user_name, self.my_ssh_private_key, script_cmd)
                 print(f'\nTPU VM {short_name} is up.')
                 print("To connect to the instance, run:")
                 print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host}")
-                running_time = timedelta(hours=pt.hour, minutes=pt.minute, seconds=pt.second)
+                running_time = timedelta(hours=walltime_hours)
                 projected_running_cost = running_time.total_seconds() / 3600.0 * unit_price
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
                 end_time = current_time + running_time
@@ -1015,21 +1288,26 @@ class GCP(Cloud):
     def execute_script(self, node_id: str, script_name: str):
         '''
         execute all the lines in a script on a compute node
+        Return: the exit status of the script (0 on success), so that callers
+                like skyway_batch can report how the job ended.
         '''
+        # the loop variable must not leak the last node of the list when the
+        # search fails, or the script would run on somebody else's instance
         node = None
-        for node in self.driver.list_nodes():
-            if node.state == "running":
-                if node.id == node_id:
-                    break
+        for candidate in self.driver.list_nodes():
+            if candidate.state == "running" and candidate.id == node_id:
+                node = candidate
+                break
         if node is not None:
             host = node.public_ips[0]
             user_name = os.environ['USER']
             script_cmd = utils.script2cmd(script_name)
 
             cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} '{script_cmd}' "
-            os.system(cmd)
+            return utils.exit_code(os.system(cmd))
         else:
             print(f"Node {node_id} does not exist.")
+            return 1
 
 
     def destroy_nodes(self, IDs=[], node_names=[], need_confirmation=True):
@@ -1058,44 +1336,65 @@ class GCP(Cloud):
                     print(f"Cannot destroy an instance {node.name} created by other users")
                     continue
 
-                creation_time_str = node.extra.get('creationTimestamp')  # GCP
-                # Convert the creation time from string to datetime object
-                creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
+                # Whether the instance is still burning time decides if this
+                # destroy has anything to bill. A node that is already stopped
+                # was accounted for when it stopped (by stop_nodes, or by its
+                # own shutdown timer), so closing its usage row here would
+                # backdate End to the destroy and bill every idle hour since.
+                was_running = node.state == "running"
+
+                # bill from the start of the current session, not from creation:
+                # an instance that was stopped and started again would otherwise
+                # be charged for every hour it sat stopped in between
+                session_start = self.get_session_start_time(node)
+                session_start_str = session_start.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 current_time = datetime.now(timezone.utc)
-                running_time = current_time - creation_time
+                running_time = current_time - session_start
                 instance_unit_cost = self.get_unit_price_instance(node)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
 
                 if need_confirmation == True:
-                    response = input(f"Do you want to destroy {node.name} (running cost ${running_cost})? NOTE: Data on the node will be removed. (y/n) ")
+                    prompt = f"Do you want to destroy {node.name}"
+                    prompt += f" (running cost ${running_cost})" if was_running \
+                        else " (already stopped, no additional cost)"
+                    response = input(f"{prompt}? NOTE: Data on the node will be removed. (y/n) ")
                     if response != 'y':
                         continue
 
+                # a deleted instance no longer reports when it stopped, so
+                # record the last session first
+                if not was_running:
+                    self.close_previous_session(node, node.id,
+                                                instance_unit_cost, node.name)
+
                 self.driver.destroy_node(node)
 
+                if not was_running:
+                    print(f"{node.name} was already stopped; no additional cost.")
+                    continue
+
                 # record the running time and cost
-                running_time = current_time - creation_time
-                instance_unit_cost = self.get_unit_price_instance(node)
-                running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
 
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
                 # store the record into the database
-                data = [node_user_name, node.id, node.size, creation_time_str, current_time_str, running_cost, remaining_balance]
+                data = [node_user_name, node.id, node.size, session_start_str, current_time_str, running_cost, remaining_balance]
 
                 if os.path.isfile(self.usage_history):
                     df = pd.read_pickle(self.usage_history)
                 else:
                     df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
 
-                if node.id not in df['InstanceID'].values:
+                # close the row for this session if one exists; a session
+                # started outside Skyway has none, and closing the newest
+                # older row instead would overwrite a correct, already-closed
+                # record and bill the gap between the two sessions
+                session_idx = self._find_session_row(df, node.id, session_start)
+                if session_idx is None:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    # since restart_nodes() prepends to the database with instance ID every time
-                    # finds the first row with instance ID to set the end time
-                    first_found_idx = df[df['InstanceID'] == node.id].index[0]
-                    df.loc[first_found_idx, 'End'] = current_time_str
+                    self._close_usage_row(df, session_idx, current_time, instance_unit_cost)
 
                 df.to_pickle(self.usage_history)
 
@@ -1111,16 +1410,25 @@ class GCP(Cloud):
                 if node_user_name != user_name:
                     print(f"Cannot destroy an instance {short_name} created by other users")
                     continue
+                # see the GCE branch above: destroying an already-stopped node
+                # must not reopen and backdate its usage row
+                was_running = self._tpu_state_str(tpu_node) == 'running'
                 creation_time = tpu_node.create_time
                 current_time = datetime.now(timezone.utc)
                 running_time = current_time - creation_time
                 instance_unit_cost = self.get_unit_price_instance(tpu_node)
                 running_cost = running_time.total_seconds() / 3600.0 * instance_unit_cost
                 if need_confirmation:
-                    response = input(f"Do you want to destroy {short_name} (running cost ${running_cost:.3f})? NOTE: Data on the node will be removed. (y/n) ")
+                    prompt = f"Do you want to destroy {short_name}"
+                    prompt += f" (running cost ${running_cost:.3f})" if was_running \
+                        else " (already stopped, no additional cost)"
+                    response = input(f"{prompt}? NOTE: Data on the node will be removed. (y/n) ")
                     if response != 'y':
                         continue
                 self._destroy_tpu_node(short_name, tpu_zone)
+                if not was_running:
+                    print(f"{short_name} was already stopped; no additional cost.")
+                    continue
                 creation_time_str = creation_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
@@ -1130,11 +1438,13 @@ class GCP(Cloud):
                     df = pd.read_pickle(self.usage_history)
                 else:
                     df = pd.DataFrame([], columns=['User', 'InstanceID', 'InstanceType', 'Start', 'End', 'Cost', 'Balance'])
-                if tpu_node.name not in df['InstanceID'].values:
+                # see the GCE branch above: only close a row belonging to this
+                # session, otherwise append a new one
+                session_idx = self._find_session_row(df, tpu_node.name, creation_time)
+                if session_idx is None:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    first_found_idx = df[df['InstanceID'] == tpu_node.name].index[0]
-                    df.loc[first_found_idx, 'End'] = current_time_str
+                    self._close_usage_row(df, session_idx, current_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
 
@@ -1250,14 +1560,13 @@ class GCP(Cloud):
                 if user_name != node_user_name:
                     continue
 
-                # Get the creation time of the instance
-                creation_time_str = node.extra.get('creationTimestamp')  # GCP
-                if creation_time_str:
-                    # Convert the creation time from string to datetime object
-                    creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
-
+                # bill from the start of the current session, not from creation:
+                # an instance that was stopped and started again would otherwise
+                # be charged for every hour it sat stopped in between
+                session_start = self.get_session_start_time(node)
+                if session_start:
                     # Calculate the running time
-                    running_time = current_time - creation_time
+                    running_time = current_time - session_start
 
                     instance_unit_cost = self.get_unit_price_instance(node)
                     running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost

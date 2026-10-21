@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # Maintainer: Trung Nguyen, Yuxing Peng
@@ -12,11 +12,12 @@ import io
 import logging
 import os
 import random
+import re
 import subprocess
 from tabulate import tabulate
 import traceback
 
-from .core import Cloud
+from .core import Cloud, parse_walltime, walltime_boot_script, is_capacity_error
 from .. import utils
 
 from colorama import Fore
@@ -56,7 +57,8 @@ class AWS(Cloud):
         for k, v in account_cfg.items():
             setattr(self, k.replace('-','_'), v)
 
-        self.usage_history = f"{account_path}usage-{account}.pkl"
+        _hist_dir = self.account.get('usage_history_path') or account_path
+        self.usage_history = os.path.join(_hist_dir, f"usage-{account}.pkl")
 
         # load cloud.yaml under $SKYWAYROOT/etc/
         cloud_path = os.environ['SKYWAYROOT'] + '/etc/'
@@ -170,6 +172,7 @@ class AWS(Cloud):
         
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
+        self.capacity_exhausted = False
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -185,9 +188,7 @@ class AWS(Cloud):
             walltime_str = "00:30:00"
         else:
             walltime_str = walltime
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second / 60)
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
         projected_cost = unit_price * walltime_hours
 
         if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -223,6 +224,9 @@ class AWS(Cloud):
             InstanceType     = self.vendor['node-types'][node_type]['name'],
             MaxCount         = count,
             MinCount         = count,
+            # cloud-init runs user data once per instance, so the walltime
+            # holds even if this command is interrupted before the SSH step
+            UserData         = walltime_boot_script(walltime_in_minutes),
             TagSpecifications=[
                 {
                     'ResourceType' : 'instance',
@@ -244,6 +248,7 @@ class AWS(Cloud):
         instance_type_name = self.vendor['node-types'][node_type]['name']
 
         instances = None
+        capacity_hit = False  # some zone was out of stock
         for zone_idx, zone in enumerate(zones_to_try):
             attempt_kwargs = dict(**create_kwargs)
             if zone:
@@ -258,6 +263,7 @@ class AWS(Cloud):
             except botocore.exceptions.ClientError as e:
                 code = e.response['Error']['Code']
                 if code in ('InsufficientInstanceCapacity', 'Unsupported'):
+                    capacity_hit = capacity_hit or is_capacity_error(e)
                     #print(f'- Zone {zone or "auto"}: {instance_type_name} is not available.')
                     if len(zones_to_try) == 1:
                         all_azs = [az['ZoneName'] for az in
@@ -272,6 +278,7 @@ class AWS(Cloud):
 
         if instances is None:
             print(f"Failed to create {node_name} in any available zone.")
+            self.capacity_exhausted = capacity_hit
             return {}
 
         nodes = {}
@@ -302,7 +309,7 @@ class AWS(Cloud):
             # record the running time and cost at launch time and expected walltime
             # then if destroy_nodes() is invoked then updated the end time and cost
             
-            running_time = timedelta(hours=pt.hour, minutes=pt.minute, seconds=pt.second)
+            running_time = timedelta(hours=walltime_hours)
             instance_unit_cost = self.get_unit_price_instance(instance)
             projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
             usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
@@ -351,8 +358,8 @@ class AWS(Cloud):
             if self.post_boot_script != "":
                 script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
                 script_cmd = utils.script2cmd(script_file)
-                cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com '{script_cmd}' "
-                p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+                utils.run_post_boot_script(f"ec2-{ip_converted}.{region}.compute.amazonaws.com",
+                                           username, self.my_ssh_private_key, script_cmd)
 
             #  mount the storage attached to the io_node (optional)
             cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com "
@@ -434,6 +441,8 @@ class AWS(Cloud):
     def execute_script(self, instance_ID: str, script_name: str):
         '''
         execute all the lines in a script on an instance
+        Return: the exit status of the script (0 on success), so that callers
+                like skyway_batch can report how the job ended.
         '''
         ip = self.get_host_ip(instance_ID)
 
@@ -445,7 +454,10 @@ class AWS(Cloud):
 
         script_cmd = utils.script2cmd(script_name)
         cmd = f"ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com -t 'eval {script_cmd}' "
-        p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+        # let the script write to the terminal as it runs: capturing the output
+        # here would discard everything the job printed
+        p = subprocess.run(cmd, shell=True, text=True)
+        return p.returncode
 
 
     def destroy_nodes(self, node_names=None, IDs=None, need_confirmation=True):
@@ -485,6 +497,11 @@ class AWS(Cloud):
                 check_id = instance_id in IDs
 
             if check_nodename or check_id:
+                # A stopped instance was already accounted for when it stopped;
+                # closing its usage row here would backdate End to the terminate
+                # and bill every idle hour in between.
+                was_running = instance.state['Name'] == 'running'
+
                 running_time = datetime.now(timezone.utc) - instance.launch_time
                 instance_unit_cost = self.get_unit_price_instance(instance)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
@@ -493,13 +510,27 @@ class AWS(Cloud):
                     print(f"Cannot destroy an instance {instance_name} created by other users")
                     continue
 
-                if need_confirmation == True: 
-                    response = input(f"Do you want to terminate the node {instance_name} {instance_id} (running cost ${running_cost:0.5f})? NOTE: Data on the node will be removed. (y/n) ")
+                if need_confirmation == True:
+                    cost_note = f" (running cost ${running_cost:0.5f})" if was_running \
+                        else " (already stopped, no additional cost)"
+                    response = input(f"Do you want to terminate the node {instance_name} {instance_id}{cost_note}? NOTE: Data on the node will be removed. (y/n) ")
                     if response != 'y':
                         continue
 
+                # the stop time is replaced by the termination time once the
+                # instance is terminated, so record the last session first
+                if not was_running:
+                    self.close_previous_session(instance, instance.instance_id,
+                                                self.get_unit_price_instance(instance),
+                                                instance_name)
+
                 instance.terminate()
-   
+
+                if not was_running:
+                    print(f"{instance_name} was already stopped; no additional cost.")
+                    instances.append(instance)
+                    continue
+
                 # record the running time and cost
                 end_time = datetime.now(timezone.utc)
                 running_time = end_time - instance.launch_time
@@ -516,10 +547,17 @@ class AWS(Cloud):
                 else:
                     df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
 
-                if instance.instance_id not in df['InstanceID'].values:
+                # close the row for this session if one exists. launch_time
+                # resets on every start, so it identifies the session; an
+                # instance started outside Skyway has no row for it, and
+                # closing the newest older row instead would overwrite a
+                # correct, already-closed record and bill the gap in between.
+                session_idx = self._find_session_row(df, instance.instance_id,
+                                                     instance.launch_time)
+                if session_idx is None:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    df.loc[df['InstanceID'] == instance.instance_id, 'End'] = end_time
+                    self._close_usage_row(df, session_idx, end_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
                 instances.append(instance)
@@ -581,7 +619,11 @@ class AWS(Cloud):
                 if instance.instance_id not in df['InstanceID'].values:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    df.loc[df['InstanceID'] == instance.instance_id, 'End'] = end_time
+                    # restart_nodes prepends one row per session, so the first
+                    # match is the newest; close only that one out and leave the
+                    # earlier sessions' timestamps intact
+                    first_found_idx = df[df['InstanceID'] == instance.instance_id].index[0]
+                    self._close_usage_row(df, first_found_idx, end_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
                 instances.append(instance)
@@ -601,9 +643,8 @@ class AWS(Cloud):
             walltime_str = walltime
 
         # shutdown the instance after the walltime (in minutes)
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second/60)
-        
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
+
         if node_names is None and IDs is None:
             raise ValueError(f"node_names and IDs cannot be both empty.")
 
@@ -626,6 +667,13 @@ class AWS(Cloud):
                     print(f"Cannot restart an instance {instance_name} from other users")
                     continue
 
+                # record the last session before the budget check, so a stale
+                # projection does not count against the balance, and before the
+                # start, which replaces the stop time
+                self.close_previous_session(instance, instance.instance_id,
+                                            self.get_unit_price_instance(instance),
+                                            instance_name)
+
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
                 usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
                 running_cost = self.get_running_cost(verbose=False)
@@ -633,7 +681,6 @@ class AWS(Cloud):
                 remaining_balance = user_budget - usage
                 node_type = instance.instance_type
                 unit_price = self.get_unit_price_instance(instance)
-                walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
                 projected_cost = unit_price * walltime_hours
 
                 if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -657,12 +704,37 @@ class AWS(Cloud):
                 instance.wait_until_running()
 
                 node_name = self.get_instance_name(instance)
+
+                # record the new session before the SSH step, so the session is
+                # accounted for even if scheduling the shutdown fails
+                current_time = datetime.now(timezone.utc)
+                session_end = current_time + timedelta(hours=walltime_hours)
+                data = [instance_user_name, instance.instance_id, instance.instance_type,
+                        current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                        session_end.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                        projected_cost, remaining_balance]
+
+                if os.path.isfile(self.usage_history):
+                    df = pd.read_pickle(self.usage_history)
+                else:
+                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+
+                # prepend so this session is the first match for this instance ID
+                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                df.to_pickle(self.usage_history)
+
                 time.sleep(30)
 
                 # make sure to shutdown the instance after the walltime (in minutes)
                 host = instance.public_ip_address
                 cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} 'sudo shutdown -P +{walltime_in_minutes}' "
                 p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+                if p.returncode != 0:
+                    self._abort_restart_session(
+                        df, unit_price, node_name,
+                        (p.stderr or '').strip() or f"ssh exited {p.returncode}",
+                        lambda: instance.stop())
+                    continue
 
                 print(f'\nInstance {node_name} is up.')
                 print("To connect to the instance, run:")
@@ -934,6 +1006,34 @@ class AWS(Cloud):
                     if tag['Value'] == instance_name:
                         return instance.instance_id
         return ''
+
+    def get_session_start_time(self, instance):
+        """When the instance last started; launch_time resets on every start."""
+        return instance.launch_time
+
+    def get_last_stop_time(self, instance):
+        """
+        When a stopped instance last stopped, or None.
+
+        Checks the SkywayStopTime tag first (written by skyway_batch background
+        jobs just before shutdown). Falls back to the timestamp embedded in
+        StateTransitionReason for instances stopped via the AWS API; that field
+        has no timestamp for OS-initiated shutdowns, and is replaced when the
+        instance is started again or terminated.
+        """
+        if instance.state['Name'] not in ('stopped', 'terminated'):
+            return None
+        for tag in (instance.tags or []):
+            if tag['Key'] == 'SkywayStopTime':
+                try:
+                    return datetime.strptime(tag['Value'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+                except ValueError:
+                    pass
+        reason = instance.state_transition_reason or ''
+        m = re.search(r'\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GMT\)', reason)
+        if m:
+            return datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+        return None
 
     def get_instance_user_name(self, instance):
         """Member function: get_instance_user_name

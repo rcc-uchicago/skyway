@@ -90,6 +90,10 @@ if __name__ == "__main__":
         if args.set_budget is not None and args.add_budget is not None:
             parser.error("Use either --set or --add, not both.")
 
+        if not account.is_admin():
+            raise SystemExit(f"Only the admins of {account_name} "
+                             f"({', '.join(account.get_admins())}) can adjust budgets.")
+
         current = float(account.users[user_name]['budget'])
 
         if args.set_budget is not None:

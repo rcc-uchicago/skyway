@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # Maintainer: Trung Nguyen
@@ -16,7 +16,7 @@ from tabulate import tabulate
 import time
 import traceback
 
-from .core import Cloud
+from .core import Cloud, parse_walltime
 from .. import utils
 
 from colorama import Fore
@@ -71,7 +71,8 @@ class AZURE(Cloud):
 
         self.private_key_file = account_path + self.account['private_key']
 
-        self.usage_history = f"{account_path}usage-{account}.pkl"
+        _hist_dir = self.account.get('usage_history_path') or account_path
+        self.usage_history = os.path.join(_hist_dir, f"usage-{account}.pkl")
 
         # load cloud.yaml under $SKYWAYROOT/etc/
         cloud_path = os.environ['SKYWAYROOT'] + '/etc/'
@@ -157,9 +158,7 @@ class AZURE(Cloud):
             walltime_str = "00:30:00"
         else:
             walltime_str = walltime
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second / 60)
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
         projected_cost = unit_price * walltime_hours
 
         if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -373,8 +372,7 @@ class AZURE(Cloud):
                 if self.post_boot_script != "":
                     script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
                     script_cmd = utils.script2cmd(script_file)
-                    cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{public_ip} '{script_cmd}' "
-                    p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+                    utils.run_post_boot_script(public_ip, user_name, self.my_ssh_private_key, script_cmd)
 
         return nodes
 
@@ -450,6 +448,11 @@ class AZURE(Cloud):
         return node_info
 
     def execute_script(self, instance_ID: str, script_name: str):
+        '''
+        execute all the lines in a script on an instance
+        Return: the exit status of the script (0 on success), so that callers
+                like skyway_batch can report how the job ended.
+        '''
         compute_client = ComputeManagementClient(self.credentials, self.account['subscription_id'])
         vm = None
         for instance in compute_client.virtual_machines.list_all():
@@ -458,12 +461,12 @@ class AZURE(Cloud):
                 break
         if vm is None:
             print(f"Node {instance_ID} does not exist.")
-            return
+            return 1
         host = self.get_host_ip(vm.name)
         user_name = os.environ['USER']
         script_cmd = utils.script2cmd(script_name)
         cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host} '{script_cmd}' "
-        os.system(cmd)
+        return utils.exit_code(os.system(cmd))
 
     def stop_nodes(self, IDs=[], node_names=[], need_confirmation=True):
         compute_client = ComputeManagementClient(self.credentials, self.account['subscription_id'])
@@ -493,8 +496,7 @@ class AZURE(Cloud):
             walltime_str = "00:30:00"
         else:
             walltime_str = walltime
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
+        walltime_hours, _ = parse_walltime(walltime_str)
 
         for vm_name in node_names:
             vm = compute_client.virtual_machines.get(resource_group_name, vm_name)

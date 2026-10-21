@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # Maintainer: Trung Nguyen, Yuxing Peng
@@ -17,7 +17,7 @@ from tabulate import tabulate
 import time
 import traceback
 
-from .core import Cloud
+from .core import Cloud, parse_walltime, is_capacity_error
 from .. import utils
 
 from colorama import Fore
@@ -68,7 +68,8 @@ class OCI(Cloud):
         self.compute_client = oci.core.ComputeClient(self.config)
         self.compute_client_composite_operations = oci.core.ComputeClientCompositeOperations(self.compute_client)
 
-        self.usage_history = f"{account_path}usage-{account}.pkl"
+        _hist_dir = self.account.get('usage_history_path') or account_path
+        self.usage_history = os.path.join(_hist_dir, f"usage-{account}.pkl")
 
         # load cloud.yaml under $SKYWAYROOT/etc/
         cloud_path = os.environ['SKYWAYROOT'] + '/etc/'
@@ -149,6 +150,7 @@ class OCI(Cloud):
         
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
+        self.capacity_exhausted = False
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -164,9 +166,7 @@ class OCI(Cloud):
             walltime_str = "00:30:00"
         else:
             walltime_str = walltime
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second / 60)
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
         projected_cost = unit_price * walltime_hours
 
         if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -220,6 +220,7 @@ class OCI(Cloud):
 
         instance_type_name = self.vendor['node-types'][node_type]['name']
         instance = None
+        capacity_hit = False  # some AD was out of stock
         for ad_idx, availability_domain in enumerate(ads_to_try):
             print(f"\nLocation: {availability_domain.name}\n")
             instance_details = oci.core.models.LaunchInstanceDetails(
@@ -247,6 +248,7 @@ class OCI(Cloud):
                     print(f"  (using fallback AD: {availability_domain.name})")
                 break
             except oci.exceptions.ServiceError as e:
+                capacity_hit = capacity_hit or is_capacity_error(e)
                 #print(f'- AD {availability_domain.name}: {instance_type_name} is not available.')
                 if ad_idx == 0 and len(ads_to_try) > 1:
                     pass
@@ -254,6 +256,7 @@ class OCI(Cloud):
 
         if instance is None:
             print(f"Failed to create {node_name} in any available AD.")
+            self.capacity_exhausted = capacity_hit
             return {}
 
         nodes = {}
@@ -274,7 +277,7 @@ class OCI(Cloud):
         # record the running time and cost at launch time and expected walltime
         # then if destroy_nodes() is invoked then updated the end time and cost
             
-        running_time = timedelta(hours=pt.hour, minutes=pt.minute, seconds=pt.second)
+        running_time = timedelta(hours=walltime_hours)
         instance_unit_cost = self.get_unit_price_instance(instance)
         projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
         usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
@@ -287,7 +290,7 @@ class OCI(Cloud):
         if os.path.isfile(self.usage_history):
             df = pd.read_pickle(self.usage_history)
         else:
-            df = pd.DataFrame([], columns=['Name','User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+            df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
 
         df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
         df.to_pickle(self.usage_history)
@@ -322,8 +325,7 @@ class OCI(Cloud):
         if self.post_boot_script != "":
             script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
             script_cmd = utils.script2cmd(script_file)
-            cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{public_ip} '{script_cmd}' "
-            p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+            utils.run_post_boot_script(public_ip, username, self.my_ssh_private_key, script_cmd)
 
         return nodes
 
@@ -400,6 +402,8 @@ class OCI(Cloud):
     def execute_script(self, instance_ID: str, script_name: str):
         '''
         execute all the lines in a script on an instance
+        Return: the exit status of the script (0 on success), so that callers
+                like skyway_batch can report how the job ended.
         '''
         ip = self.get_host_ip(instance_ID)
 
@@ -411,7 +415,10 @@ class OCI(Cloud):
 
         script_cmd = utils.script2cmd(script_name)
         cmd = f"ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@{ip} -t 'eval {script_cmd}' "
-        p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+        # let the script write to the terminal as it runs: capturing the output
+        # here would discard everything the job printed
+        p = subprocess.run(cmd, shell=True, text=True)
+        return p.returncode
 
 
     def destroy_nodes(self, node_names=None, IDs=None, need_confirmation=True):
@@ -459,11 +466,18 @@ class OCI(Cloud):
                     print(f"Cannot terminate an instance {instance.display_name} created by other users")
                     continue
 
+                # A stopped instance was already accounted for when it stopped;
+                # closing its usage row here would backdate End to the terminate
+                # and bill every idle hour in between.
+                was_running = instance.lifecycle_state == 'RUNNING'
+
                 running_time = datetime.now(timezone.utc) - instance.time_created
                 instance_unit_cost = self.get_unit_price_instance(instance)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
 
-                response = input(f"Do you want to terminate the node {instance.id} (running cost ${running_cost:0.5f})? NOTE: Data on the node will be removed. (y/n) ")
+                cost_note = f" (running cost ${running_cost:0.5f})" if was_running \
+                    else " (already stopped, no additional cost)"
+                response = input(f"Do you want to terminate the node {instance.id}{cost_note}? NOTE: Data on the node will be removed. (y/n) ")
                 if response != 'y':
                     continue
 
@@ -477,6 +491,11 @@ class OCI(Cloud):
                     operation_kwargs=args,
                     wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_TERMINATED]
                 )
+
+                if not was_running:
+                    print(f"{instance.display_name} was already stopped; "
+                          f"usage history left unchanged.")
+                    continue
 
                 # record the running time and cost
                 end_time = datetime.now(timezone.utc)
@@ -493,12 +512,29 @@ class OCI(Cloud):
                 if os.path.isfile(self.usage_history):
                     df = pd.read_pickle(self.usage_history)
                 else:
-                    df = pd.DataFrame([], columns=['Name','User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
 
                 if instance.id not in df['InstanceID'].values:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    df.loc[df['InstanceID'] == instance.id, 'End'] = end_time
+                    # Rows are prepended one per session, so the first match is
+                    # the newest. Unlike GCP and AWS, OCI reports no last-start
+                    # time (the Instance model carries only time_created), so
+                    # there is no way to tell whether that row belongs to the
+                    # session being destroyed. If it is already closed its End
+                    # and Cost are correct, and rewriting them would bill every
+                    # hour between the two sessions — leave the ledger alone and
+                    # say so, rather than write a figure we cannot justify.
+                    first_found_idx = df[df['InstanceID'] == instance.id].index[0]
+                    if self._usage_row_is_closed(df, first_found_idx, end_time):
+                        print(f"WARNING: the most recent usage row for {instance.id} is "
+                              f"already closed, and OCI does not report when the "
+                              f"current session started.")
+                        print(f"         This session was NOT recorded. Reconcile it with:")
+                        print(f"           skyway_history -A {self.account_name} "
+                              f"-u {user_name} --amend {instance.id}")
+                        continue
+                    self._close_usage_row(df, first_found_idx, end_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
     def stop_nodes(self, IDs=[], node_names=[], need_confirmation=True):
@@ -537,14 +573,9 @@ class OCI(Cloud):
                 instance_unit_cost = self.get_unit_price_instance(instance)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
 
-                args = {
-                    'preserve_boot_volume': True,
-                    'preserve_data_volumes_created_at_launch': True,
-                }
-
-                self.compute_client_composite_operations.stop_instance_and_wait_for_state(
+                self.compute_client_composite_operations.instance_action_and_wait_for_state(
                     instance.id,
-                    operation_kwargs=args,
+                    'STOP',
                     wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_STOPPED]
                 )
 
@@ -563,12 +594,16 @@ class OCI(Cloud):
                 if os.path.isfile(self.usage_history):
                     df = pd.read_pickle(self.usage_history)
                 else:
-                    df = pd.DataFrame([], columns=['Name','User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
 
                 if instance.id not in df['InstanceID'].values:
                     df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
                 else:
-                    df.loc[df['InstanceID'] == instance.id, 'End'] = end_time
+                    # restart_nodes prepends one row per session, so the first
+                    # match is the newest; close only that one out and leave the
+                    # earlier sessions' timestamps intact
+                    first_found_idx = df[df['InstanceID'] == instance.id].index[0]
+                    self._close_usage_row(df, first_found_idx, end_time, instance_unit_cost)
                 df.to_pickle(self.usage_history)
 
         
@@ -588,8 +623,7 @@ class OCI(Cloud):
             walltime_str = walltime
 
         # shutdown the instance after the walltime (in minutes)
-        pt = datetime.strptime(walltime_str, "%H:%M:%S")
-        walltime_in_minutes = int(pt.hour * 60 + pt.minute + pt.second/60)
+        walltime_hours, walltime_in_minutes = parse_walltime(walltime_str)
 
         # List all instances in the compartment
         instance_list = oci.pagination.list_call_get_all_results(
@@ -614,7 +648,6 @@ class OCI(Cloud):
                 usage = usage + running_cost
                 remaining_balance = user_budget - usage
                 unit_price = self.get_unit_price_instance(instance)
-                walltime_hours = pt.hour + pt.minute / 60 + pt.second / 3600
                 projected_cost = unit_price * walltime_hours
 
                 if remaining_balance <= 0 or remaining_balance < projected_cost:
@@ -634,16 +667,30 @@ class OCI(Cloud):
 
                 print(Fore.BLUE + f"Starting an instance ...\n", end=" ")
 
-                args = {
-                    'preserve_boot_volume': True,
-                    'preserve_data_volumes_created_at_launch': True,
-                }
-
-                self.compute_client_composite_operations.start_instance_and_wait_for_state(
+                self.compute_client_composite_operations.instance_action_and_wait_for_state(
                     instance.id,
-                    operation_kwargs=args,
-                    wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_STOPPED]
+                    'START',
+                    wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_RUNNING]
                 )
+
+                # record the new session before the SSH step, so the session is
+                # accounted for even if scheduling the shutdown fails
+                current_time = datetime.now(timezone.utc)
+                session_end = current_time + timedelta(hours=walltime_hours)
+
+                data = [user_name, instance.id, instance.shape,
+                        current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                        session_end.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                        projected_cost, remaining_balance]
+
+                if os.path.isfile(self.usage_history):
+                    df = pd.read_pickle(self.usage_history)
+                else:
+                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+
+                # prepend so this session is the first match for this instance ID
+                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                df.to_pickle(self.usage_history)
 
                 time.sleep(30)
 
@@ -651,34 +698,19 @@ class OCI(Cloud):
                 public_ip_address = self.get_host_ip(instance.id)
                 cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{public_ip_address} 'sudo shutdown -P +{walltime_in_minutes}' "
                 p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+                if p.returncode != 0:
+                    self._abort_restart_session(
+                        df, unit_price, instance.display_name,
+                        (p.stderr or '').strip() or f"ssh exited {p.returncode}",
+                        lambda: self.compute_client_composite_operations.instance_action_and_wait_for_state(
+                            instance.id, 'STOP',
+                            wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_STOPPED]))
+                    continue
 
                 print(f'\nInstance {instance.name} is up.')
                 print("To connect to the instance, run:")
                 print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{public_ip_address} or")
                 print(f"  skyway_connect --account={self.account_name} -J {instance.display_name}")
-
-                # record the running time and cost
-                end_time = datetime.now(timezone.utc)
-                running_time = end_time - instance.time_created
-                instance_unit_cost = self.get_unit_price_instance(instance)
-                running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-
-                # store the record into the database
-                instance_type = instance.shape
-                data = [user_name, instance.id, instance_type,
-                        instance.time_created, end_time, running_cost, remaining_balance]
-
-                if os.path.isfile(self.usage_history):
-                    df = pd.read_pickle(self.usage_history)
-                else:
-                    df = pd.DataFrame([], columns=['Name','User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
-
-                if instance.id not in df['InstanceID'].values:
-                    df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-                else:
-                    df.loc[df['InstanceID'] == instance.id, 'End'] = end_time
-                df.to_pickle(self.usage_history)
 
     def check_valid_user(self, user_name, verbose=False):
         if user_name not in self.users:
