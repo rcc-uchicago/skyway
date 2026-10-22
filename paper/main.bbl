@@ -70,9 +70,48 @@ A.~B. Yoo, M.~A. Jette, M.~Grondona, {SLURM}: Simple {Linux} utility for
 \newblock \href {https://doi.org/10.1007/10968987_3}
   {\path{doi:10.1007/10968987_3}}.
 
+\bibitem{ClusterToolkit}
+\href{https://docs.cloud.google.com/cluster-toolkit/docs/overview}{{Google
+  Cloud Cluster Toolkit}}, accessed October 2026.
+\newline\urlprefix\url{https://docs.cloud.google.com/cluster-toolkit/docs/overview}
+
+\bibitem{SlurmElastic}
+\href{https://slurm.schedmd.com/elastic_computing.html}{{Slurm} elastic
+  computing (cloud bursting)}, accessed October 2026.
+\newline\urlprefix\url{https://slurm.schedmd.com/elastic_computing.html}
+
+\bibitem{HTCondorAnnex}
+\href{https://htcondor.readthedocs.io/en/v9_0/cloud-computing/annex-users-guide.html}{{HTCondor
+  Annex} user's guide}, accessed October 2026.
+\newline\urlprefix\url{https://htcondor.readthedocs.io/en/v9_0/cloud-computing/annex-users-guide.html}
+
+\bibitem{Parsl2019}
+Y.~Babuji, A.~Woodard, Z.~Li, D.~S. Katz, B.~Clifford, R.~Kumar, L.~Lacinski,
+  R.~Chard, J.~M. Wozniak, I.~Foster, M.~Wilde, K.~Chard, {Parsl}: Pervasive
+  parallel programming in {Python}, in: Proceedings of the 28th International
+  Symposium on High-Performance Parallel and Distributed Computing (HPDC '19),
+  ACM, 2019, pp. 25--36.
+\newblock \href {https://doi.org/10.1145/3307681.3325400}
+  {\path{doi:10.1145/3307681.3325400}}.
+
+\bibitem{funcX2020}
+R.~Chard, Y.~Babuji, Z.~Li, T.~Skluzacek, A.~Woodard, B.~Blaiszik, I.~Foster,
+  K.~Chard, {funcX}: A federated function serving fabric for science, in:
+  Proceedings of the 29th International Symposium on High-Performance Parallel
+  and Distributed Computing (HPDC '20), ACM, 2020, pp. 65--76.
+\newblock \href {https://doi.org/10.1145/3369583.3392683}
+  {\path{doi:10.1145/3369583.3392683}}.
+
 \bibitem{Mithril}
 \href{https://docs.mithril.ai/}{{Mithril}}, accessed January 2026.
 \newline\urlprefix\url{https://docs.mithril.ai/}
+
+\bibitem{Jetstream2021}
+D.~Y. Hancock, et~al., {Jetstream2}: Accelerating cloud computing via
+  {Jetstream}, in: Practice and Experience in Advanced Research Computing 2021:
+  Evolution Across All Dimensions (PEARC '21), ACM, 2021.
+\newblock \href {https://doi.org/10.1145/3437359.3465565}
+  {\path{doi:10.1145/3437359.3465565}}.
 
 \bibitem{ACCESS2023}
 T.~J. Boerner, S.~Deems, T.~R. Furlani, S.~L. Knuth, J.~Towns, {ACCESS}:
@@ -82,6 +121,27 @@ T.~J. Boerner, S.~Deems, T.~R. Furlani, S.~L. Knuth, J.~Towns, {ACCESS}:
   2023, pp. 173--176.
 \newblock \href {https://doi.org/10.1145/3569951.3597559}
   {\path{doi:10.1145/3569951.3597559}}.
+
+\bibitem{ColdFront2021}
+A.~E. Bruno, et~al., {ColdFront}: Resource allocation management system, in:
+  Practice and Experience in Advanced Research Computing 2021: Evolution Across
+  All Dimensions (PEARC '21), ACM, 2021.
+
+\bibitem{XDMoD2015}
+J.~T. Palmer, S.~M. Gallo, T.~R. Furlani, M.~D. Jones, R.~L. DeLeon, J.~P.
+  White, N.~Simakov, A.~K. Patra, J.~Sperhac, T.~Yearke, R.~Rathsam, M.~Innus,
+  C.~D. Cornelius, J.~C. Browne, W.~L. Barth, R.~T. Evans, {Open XDMoD}: A tool
+  for the comprehensive management of high-performance computing resources,
+  Computing in Science \& Engineering 17~(4) (2015) 52--62.
+\newblock \href {https://doi.org/10.1109/MCSE.2015.68}
+  {\path{doi:10.1109/MCSE.2015.68}}.
+
+\bibitem{OnDemand2018}
+D.~Hudak, D.~Johnson, A.~Chalker, J.~Nicklas, E.~Franz, T.~Dockendorf, B.~L.
+  McMichael, {Open OnDemand}: A web-based client portal for {HPC} centers,
+  Journal of Open Source Software 3~(25) (2018) 622.
+\newblock \href {https://doi.org/10.21105/joss.00622}
+  {\path{doi:10.21105/joss.00622}}.
 
 \bibitem{pandas2010}
 W.~McKinney, Data structures for statistical computing in {Python}, in:
@@ -98,6 +158,14 @@ F.~Neese, Software update: The {ORCA} program system---version 5.0, WIREs
   Computational Molecular Science 12~(1) (2022) e1606.
 \newblock \href {https://doi.org/10.1002/wcms.1606}
   {\path{doi:10.1002/wcms.1606}}.
+
+\bibitem{GROMACS2015}
+M.~J. Abraham, T.~Murtola, R.~Schulz, S.~P{\'a}ll, J.~C. Smith, B.~Hess,
+  E.~Lindahl, {GROMACS}: High performance molecular simulations through
+  multi-level parallelism from laptops to supercomputers, SoftwareX 1--2 (2015)
+  19--25.
+\newblock \href {https://doi.org/10.1016/j.softx.2015.06.001}
+  {\path{doi:10.1016/j.softx.2015.06.001}}.
 
 \bibitem{WEST2015}
 M.~Govoni, G.~Galli, Large scale {GW} calculations, Journal of Chemical Theory
