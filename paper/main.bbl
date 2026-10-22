@@ -57,11 +57,6 @@ Z.~Yang, Z.~Wu, M.~Luo, W.-L. Chiang, R.~Bhardwaj, W.~Kwon, S.~Zhuang, F.~S.
   accessed October 2026.
 \newline\urlprefix\url{https://github.com/skypilot-org/skypilot}
 
-\bibitem{ApacheLibcloud}
-\href{https://libcloud.apache.org}{{Apache Libcloud}}, version 3.9.0, accessed
-  October 2026.
-\newline\urlprefix\url{https://libcloud.apache.org}
-
 \bibitem{Slurm2003}
 A.~B. Yoo, M.~A. Jette, M.~Grondona, {SLURM}: Simple {Linux} utility for
   resource management, in: Job Scheduling Strategies for Parallel Processing
@@ -101,6 +96,11 @@ R.~Chard, Y.~Babuji, Z.~Li, T.~Skluzacek, A.~Woodard, B.~Blaiszik, I.~Foster,
   and Distributed Computing (HPDC '20), ACM, 2020, pp. 65--76.
 \newblock \href {https://doi.org/10.1145/3369583.3392683}
   {\path{doi:10.1145/3369583.3392683}}.
+
+\bibitem{ApacheLibcloud}
+\href{https://libcloud.apache.org}{{Apache Libcloud}}, version 3.9.0, accessed
+  October 2026.
+\newline\urlprefix\url{https://libcloud.apache.org}
 
 \bibitem{Mithril}
 \href{https://docs.mithril.ai/}{{Mithril}}, accessed January 2026.

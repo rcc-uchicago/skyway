@@ -1,0 +1,84 @@
+% Architecture of Skyway: who uses which component, and how the installation
+% on the HPC login node reaches the cloud accounts and their nodes.
+% Requires: tikz with the fit, arrows.meta, backgrounds and calc libraries,
+% and the color codekw defined in main.tex.
+\begin{tikzpicture}[
+    font=\footnotesize,
+    >={Stealth[length=2mm]},
+    every node/.style={align=center},
+    box/.style={rounded corners=2pt, minimum height=0.95cm, inner sep=2pt},
+    person/.style={box, draw=black!60, fill=white, text width=2.55cm},
+    comp/.style={box, draw=codekw!70, fill=codekw!6, text width=2.15cm},
+    store/.style={box, draw=black!45, fill=black!4, text width=2.15cm},
+    acct/.style={box, draw=orange!70!black, fill=orange!6, minimum height=0.72cm,
+                 text width=3.15cm, inner xsep=4pt, align=left},
+    vm/.style={draw=orange!70!black, fill=white, minimum width=0.34cm,
+               minimum height=0.24cm, inner sep=0pt},
+    group/.style={rounded corners=4pt, inner sep=6pt},
+    flow/.style={->, draw=black!70, semithick},
+    lbl/.style={font=\scriptsize\itshape, text=black!75, inner sep=1.5pt},
+    sub/.style={font=\scriptsize},
+]
+
+% ------------------------------------------------------------ login node
+% interfaces
+\node[comp] (cli)   at (4.15, 3.0) {\textbf{Command-line}\\\textbf{tools}\\[-1pt] {\scriptsize\texttt{skyway\_*}}};
+\node[comp] (dash)  at (6.6, 3.0) {\textbf{Skyway}\\\textbf{Dashboard}\\[-1pt] {\scriptsize web GUI}};
+\node[comp] (admin) at (9.05, 3.0) {\textbf{Admin tools}\\[-1pt] {\scriptsize budgets,}\\[-2pt] {\scriptsize usage repair}};
+% the package
+\node[comp, text width=6.9cm, minimum height=1.05cm] (pkg) at (6.6, 1.35)
+    {\textbf{\texttt{skyway} Python package}\\[1pt]
+     {\scriptsize base class \texttt{Cloud}\\[-1pt] derived classes \texttt{AWS}, \texttt{AZURE}, \texttt{GCP}, \texttt{OCI}, \texttt{SLURMCluster}}};
+% state and enforcement
+\node[store] (config) at (4.15,-0.35) {\textbf{Configuration}\\[-1pt] {\scriptsize \texttt{cloud.yaml},}\\[-2pt] {\scriptsize \texttt{accounts/*.yaml}}};
+\node[store] (ledger) at (6.6,-0.35) {\textbf{Usage history}\\[-1pt] {\scriptsize per account,}\\[-2pt] {\scriptsize budget log}};
+\node[comp]  (watch)  at (9.05,-0.35) {\textbf{Watchdog}\\[-1pt] {\scriptsize (cron) budget}\\[-2pt] {\scriptsize enforcement}};
+
+\begin{scope}[on background layer]
+  \node[group, draw=black!55, fill=black!1.5, fit=(cli)(admin)(pkg)(config)(watch),
+        label={[font=\footnotesize\bfseries, rotate=90, anchor=south, align=center]west:HPC login node\\ (installation site)}] (login) {};
+\end{scope}
+
+\draw[flow] (cli)   -- (cli |- pkg.north);
+\draw[flow] (dash)  -- (pkg);
+\draw[flow] (admin) -- (admin |- pkg.north);
+\draw[flow] (watch) -- (watch |- pkg.south);
+\draw[flow, <->] (ledger) -- node[lbl, right] {read / write} (pkg);
+\draw[flow] (config) -- node[lbl, left] {read} (config |- pkg.south);
+
+% ------------------------------------------------------------ people
+\node[person] (users)   at (5.4, 4.75) {\textbf{Users}\\[-1pt] {\scriptsize researchers, students}};
+\node[person] (holders) at (9.05, 4.75)  {\textbf{Account holders}\\[-1pt] {\scriptsize PIs, account admins}};
+\node[person] (staff)   at (4.15,-2.35) {\textbf{Skyway admins}\\[-1pt] {\scriptsize HPC staff}};
+
+\draw[flow] (users.south) ++(-0.55,0) -- node[lbl, left=4pt, pos=0.4] {request,\\ monitor} (cli.north);
+\draw[flow] (users.south) ++( 0.55,0) -- (dash.north);
+\draw[flow] (holders) -- node[lbl, right] {set budgets} (admin);
+\draw[flow] (staff) -- node[lbl, left] {install,\\ configure} (config);
+\draw[flow, dashed] (staff.east) -| node[lbl, pos=0.25, above] {schedule (cron)} (watch.south);
+
+% ------------------------------------------------------------ clouds
+\newcommand{\vms}[2][orange!70!black]{%
+  \node[vm, draw=#1] at ($(#2.east)+(-0.82,-0.13)$) {};
+  \node[vm, draw=#1] at ($(#2.east)+(-0.42,-0.13)$) {};
+  \node[vm, draw=#1] at ($(#2.east)+(-0.82, 0.15)$) {};}
+\node[acct] (aws)   at (14.6, 3.15) {\textbf{AWS} account};
+\node[acct] (azure) at (14.6, 2.25) {\textbf{Azure} subscr.};
+\node[acct] (gcp)   at (14.6, 1.35) {\textbf{GCP} project};
+\node[acct] (oci)   at (14.6, 0.45) {\textbf{OCI} tenancy};
+\vms{aws}\vms{azure}\vms{gcp}\vms{oci}
+\begin{scope}[on background layer]
+  \node[group, draw=orange!70!black, fill=orange!2, fit=(aws)(oci),
+        label={[font=\footnotesize\bfseries, anchor=north, yshift=-1pt, align=center]south:Cloud accounts\\ and their nodes (VMs)}] (clouds) {};
+\end{scope}
+\node[acct, draw=black!55, fill=black!4] (slurm) at (14.6,-2.35) {\textbf{On-prem}\\ Slurm cluster};
+\vms[black!55]{slurm}
+
+\draw[flow, very thick, draw=orange!70!black] ($(pkg.east)+(0,0.15)$) -- node[lbl, above, align=center] {vendor SDKs} node[lbl, below, align=center] {create, stop,\\ restart,\\ terminate} ($(clouds.west |- pkg.east)+(0,0.15)$);
+\draw[flow] ($(pkg.east)+(0,-0.3)$) -- ++(0.25,0) |- node[lbl, pos=0.75, above] {\texttt{salloc}} (slurm.west);
+
+% users reach their nodes directly; holders grant Skyway access to the accounts
+\draw[flow, dashed, draw=codekw] (users.north) -- ++(0,0.5) -| node[lbl, pos=0.25, above] {SSH: connect, transfer data, run job scripts} ($(clouds.north)+(1.2,0)$);
+\draw[flow, dashed] (holders.east) -| node[lbl, pos=0.75, left, align=right] {grant access\\ (IAM identity)} ($(clouds.north)+(-1.2,0)$);
+
+\end{tikzpicture}
