@@ -392,6 +392,7 @@ users:
 \end{lstlisting}
 
 \section{Applications}
+\label{sec:apps}
 \subsection{Running interactive and batch jobs}
 
 The Skyway command line interface (CLI) tool provides the Slurm-like commands to interact with the cloud resources at the terminal of the HPC login nodes.  Figure \ref{fig:cli} shows a snapshot of the Skyway CLI tool when the user logs in to the on-prem HPC login node, loads the \texttt{skyway/2.1.0} module, lists the available VM types in the cloud account \texttt{rcc-aws}, and submits an interactive job with the VM type \texttt{c1} for a wall time of 2 hours.
@@ -473,7 +474,7 @@ The usage and balance shown by \texttt{skyway\_usage} are computed from the usag
 \section{Use cases}
 \label{sec:usecases}
 
-Skyway 2.0 has been in production and installed on the UChicago Midway3 cluster as a standard software module. A dedicated website for our Skyway deployment and user guide is located at \href{https://cloud-skyway.rcc.uchicago.edu/}{https://cloud-skyway.rcc.uchicago.edu/}. As the time of writing, the software module has been used by 6 research groups to use the Google Cloud Platform (GCP) resources. The expenditure is more than \$100,000 credits during 10/2025-10/2026. The ability to access to the cloud resources almost immediately helps users to perform their research, which would be pending for on-premises hardware availability for months otherwise.
+Skyway 2.0 has been in production and installed on the UChicago Midway3 cluster as a standard software module. A dedicated website for our Skyway deployment and user guide is located at \href{https://cloud-skyway.rcc.uchicago.edu/}{https://cloud-skyway.rcc.uchicago.edu/}. As the time of writing, the software module has been used by 11 researchers in 6 research groups to use the Google Cloud Platform (GCP) resources. The expenditure is more than \$150,000 credits during 10/2025-10/2026. The usage is distributed among many-core and large-memory CPU-only instances and multiple-GPU instances including NVIDIA L4, A100 and H100 GPUs. The ability to access to the cloud resources promptly is highly valuable for users to perform their research, which would be pending for on-premises hardware availability for months otherwise.
 
 Examples of the workflows used by the researchers are given below.
 
@@ -536,21 +537,31 @@ It is important to note that the usage history of Skyway accounts for the comput
 %\subsection{Running Jupyter sessions through Open OnDemand}
 %This example shows how to create a Jupyter session on an AWS EC2 instance, requested through the Skyway interactive app on our Open OnDemand portal. In this case, we develop the app.
 
-\section{Conclusion and Future Directions}
+\section{Open problems and invitation to contribute}
+\label{sec:open}
+Skyway 2.0 shows that per-user budgets on a shared cloud account, with Slurm-like commands on the login node, work in production in the most trusted and simplest setting: the users of a cloud account cooperate, the usage history is a file, and the code runs as the user, with no service to operate. Going beyond this setting requires expertise that a single research computing center does not have, and we invite the community to contribute. We list the open problems below, with where Skyway stands today and what is missing; each will be tracked as an issue in the repository.
+
+\paragraph{Security and isolation}
+The budgets hold only for users who cooperate (Section \ref{sec:limitations}). The next steps are known: running the Skyway commands as a service user through \texttt{sudo}, so that the users cannot read the credentials or change the usage history; per-user SSH keys; and a separate identity for the nodes, with only the roles needed on the nodes. Their design needs review by security practitioners, in particular the identification of the calling user under \texttt{sudo}, the handling of the credentials of the trusted agent, and the detection of the use of the credentials outside of Skyway from the audit logs of the vendors.
+
+\paragraph{Accounting}
+The usage history is a pickled \texttt{DataFrame} without a lock, and the prices are fixed in \texttt{cloud.yaml}. Open questions are which storage keeps the design free of a service while supporting concurrent updates (a locked file, SQLite on a shared file system, or a database server); how to import the prices, discounts and credits of the vendors; and how to reconcile the usage history with the billing exports of the vendors automatically, so that the costs outside the compute time, such as storage and data transfer, are attributed to the users as well.
+
+\paragraph{Allocations and reporting}
+The budgets of Skyway are set in its own configuration files. Research computing centers already manage allocations with tools such as ColdFront, and report usage with Open XDMoD. Taking the budgets from the allocations of ColdFront, and reporting the cloud usage to XDMoD alongside the on-prem usage, would let centers manage cloud and on-prem resources in one place.
+
+\paragraph{Scheduler integration}
+A batch job runs on a single node, without a queue (Section \ref{sec:apps}). Multi-node jobs, job arrays, and requests that wait for capacity instead of failing need either a scheduler on the cloud side or a closer integration with Slurm, as in Skyway 1.0, while keeping the budget checks. Spot (preemptible) instances, combined with checkpointing, would lower the cost of fault-tolerant workloads.
+
+\paragraph{Interfaces}
+An interactive app for Open OnDemand that starts a Jupyter or Visual Studio Code server on a cloud node would let users reach cloud nodes from the same portal as the on-prem cluster. Choosing a node type is also hard for new users: a recommender that suggests node types from the workload, the prices and the available capacity, possibly with the help of a language model, would need a benchmark of workloads to be evaluated.
+
+\paragraph{Backends}
+New resource providers, such as IBM Cloud, OpenStack, Jetstream2 and Lambda, are added by deriving a class from \texttt{Cloud}. The features of Table \ref{tab:vendor_features} that are missing on Azure and OCI, and testing with production workloads on AWS, Azure and OCI, need sites with accounts on these vendors.
+
+\section{Conclusion}
 \label{sec:conclusion}
-In summary, we develop a flexible and versatile platform that enables smooth transitions between HPC and cloud resources. Skyway 2.0 provides a single object-oriented Python API on top of the SDKs of AWS, Azure, GCP and OCI, and of the Slurm scheduler, together with Slurm-like commands and a web dashboard built on that API. Skyway lets researchers use commercial cloud resources from their HPC login node in much the same way as their local cluster: existing single-node job scripts run on cloud nodes with only minor changes, without using the cloud consoles. Importantly, Skyway provides cloud account holders and admins with a way to monitor and allocate the budget of a cloud account, whether it is paid directly, by the university, or by cloud credits such as those from NIH STRIDES and NSF CloudBank, to individual group members, under the trust model stated in Section \ref{sec:limitations}.
-
-Skyway broadens access to cloud resources for researchers by lowering the barriers due to cloud vendor-specific complexity and steep learning curves. In production on the Midway3 cluster, it has given research groups access to hardware that is not available on-prem, such as the latest GPUs, and to cloud services such as generative AI models, without queueing time.
-
-The flexibility of the Skyway platform makes it easy for developers and system admins to manage multiple cloud accounts and add new functionalities specific to on-prem and cloud vendors. Several directions are underway or planned:
-\begin{itemize}
-    \item Incorporating generative AI APIs (such as Claude and OpenAI) available at the deployment site to improve user experience, e.g., suggesting the most suitable instances for a given workload within a cloud account and across cloud vendors.
-    \item Supporting other cloud backends, including IBM Cloud, OpenStack and Lambda Labs, by deriving new classes from the base class \texttt{Cloud}.
-    \item Implementing an interactive app for Open OnDemand that starts a Jupyter or Visual Studio Code server on a cloud node and opens it in the web browser of the user, so that cloud nodes can be used from the same portal as the on-prem cluster.
-    \item Strengthening the security model (Section \ref{sec:limitations}): a lock on the usage history, a separate identity for the nodes, per-user SSH keys, and Skyway commands run as a service user through \texttt{sudo}, so that the per-user budgets hold against users who do not cooperate.
-    \item Automating the reconciliation of the usage history, so that the sessions that end outside of Skyway are corrected without the intervention of the admins.
-    \item Lowering the cost of fault-tolerant workloads with spot (preemptible) instances, combined with checkpointing to the persistent storage.
-\end{itemize}
+Skyway 2.0 lets researchers use commercial cloud resources from their HPC login node with Slurm-like commands, and lets cloud account holders allocate the budget of an account, whether paid directly, by the university, or by credits from NIH STRIDES and NSF CloudBank, to the members of their group. It provides a single Python API over AWS, Azure, GCP, OCI and Slurm, with command-line tools and a web dashboard on top. In production on the Midway3 cluster for a year, it has given six research groups access to hardware that is not available on-prem, such as the latest GPUs, and to cloud services such as generative AI models, without queueing time. We have stated the trust model under which it works, and the open problems that remain; we hope that this paper will serve as a starting point for a community effort on them.
 
 \section{Acknowledgments}
 We thank Yuxing Peng, Varun Sharma, Himanshi Yadav, Virender Kumar and Ross Hyman for many helpful discussions. We appreciate the technical support by the Amazon Web Services (AWS), Google Cloud Platform (GCP) and Oracle Cloud Infrastructure (OCI).

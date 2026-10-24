@@ -186,6 +186,26 @@ What each comparison answers:
 - Persistent disk, Cloud Storage, network egress, Vertex AI and unlabeled costs, and the credits:
   the costs outside the budgets (concern 5).
 
+## Status and next steps (2026-10-22)
+
+**Direction:** the paper is now a proof-of-concept / kickoff paper (Skyway works in production in the
+most trusted, simplest setting; open problems invite collaborators). Target: **PEARC27** (deadline
+usually around March 2027); an SC27 workshop later.
+
+Done in the text (commits `a7b23cb`, `ea9e967`, plus uncommitted Section 8 "Open problems"):
+contributions, vendor feature table, single-node wording, Related work + comparison table, Security
+model and limitations + Table "Limitations", user-guide cuts, Open problems section, shorter Conclusion.
+
+Next:
+1. Abstract and introduction: reframe as a proof of concept with an invitation to contribute.
+2. Decide: keep "each will be tracked as an issue in the repository"? Keep Jetstream2 as a backend?
+3. Production statistics from the GCP billing data and the usage histories (user is collecting them).
+4. "Lessons learned" subsection (needs the user's input); retake the two screenshots.
+5. Minor issues list above; check the Related work facts.
+6. Convert to the ACM two-column template once the PEARC27 CFP is out, and trim to the page limit.
+7. Code (separate session): double counting, file lock, per-user SSH keys, node service account,
+   `sudo` service user.
+
 ## Suggested plan
 
 1. Quick fixes: minor issues (writing, 5.1 contradiction, version note, Section 2.5 placement).
