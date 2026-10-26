@@ -1591,19 +1591,9 @@ class GCP(Cloud):
         """
         return self.driver.list_nodes()
 
-    def get_running_cost(self, verbose=True, user_name=None, df=None):
-        '''
-        Live cost of the user's running instances that the usage history does
-        not already hold (see unrecorded_running_cost). Pass df when the PKL
-        is locked by a UsageLedger, so it is not read again by path.
-        '''
+    def get_running_sessions(self, user_name):
         current_time = datetime.now(timezone.utc)
-        if user_name is None:
-            user_name = os.environ['USER']
-        if df is None:
-            df = UsageLedger(self.usage_history).read()
-        nodes = []
-        total_cost = 0.0
+        sessions = []
         for node in self.driver.list_nodes():
             if self.get_instance_name(node) in self.account['protected_nodes']:
                 continue
@@ -1622,10 +1612,8 @@ class GCP(Cloud):
 
                     instance_unit_cost = self.get_unit_price_instance(node)
                     running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                    total_cost = total_cost + self.unrecorded_running_cost(
-                        df, node.id, session_start, running_cost)
-
-                    nodes.append([node.name, node.size, node.id, node.public_ips[0], running_time, running_cost])
+                    sessions.append({'id': node.id, 'start': session_start, 'cost': running_cost,
+                                     'row': [node.name, node.size, node.id, node.public_ips[0], running_time, running_cost]})
 
         if self.tpu_client is not None:
             for tpu_node in self._list_tpu_nodes():
@@ -1641,15 +1629,27 @@ class GCP(Cloud):
                 running_time = current_time - creation_time
                 instance_unit_cost = self.get_unit_price_instance(tpu_node)
                 running_cost = running_time.total_seconds() / 3600.0 * instance_unit_cost
-                total_cost += self.unrecorded_running_cost(
-                    df, tpu_node.name, creation_time, running_cost)
                 external_ip = self._get_tpu_external_ip(tpu_node) or '--'
-                nodes.append([short_name, tpu_node.accelerator_type, tpu_node.name, external_ip, running_time, running_cost])
+                sessions.append({'id': tpu_node.name, 'start': creation_time, 'cost': running_cost,
+                                 'row': [short_name, tpu_node.accelerator_type, tpu_node.name, external_ip, running_time, running_cost]})
+        return sessions
 
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
+        '''
+        Live cost of the user's running instances that the usage history does
+        not already hold (see unrecorded_running_cost). Pass df when the PKL
+        is locked by a UsageLedger, so it is not read again by path.
+        '''
+        if user_name is None:
+            user_name = os.environ['USER']
+        if df is None:
+            df = UsageLedger(self.usage_history).read()
+        sessions = self.get_running_sessions(user_name)
+        total_cost = sum(self.unrecorded_running_cost(df, s['id'], s['start'], s['cost'])
+                         for s in sessions)
         if verbose == True:
-            print(tabulate(nodes, headers=['Name', 'Type', 'Instance ID', 'Host', 'Running Time', 'Running Cost']))
+            print(tabulate([s['row'] for s in sessions], headers=['Name', 'Type', 'Instance ID', 'Host', 'Running Time', 'Running Cost']))
             print("")
-
         return total_cost
 
     def get_private_key(self):

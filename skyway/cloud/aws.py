@@ -1099,22 +1099,10 @@ class AWS(Cloud):
             return self.vendor['node-types'][node_type]['price']
         return -1.0
 
-    def get_running_cost(self, verbose=True, user_name=None, df=None):
-        '''
-        Live cost of the user's running instances that the usage history does
-        not already hold (see unrecorded_running_cost). Pass df when the PKL
-        is locked by a UsageLedger, so it is not read again by path.
-        '''
-        instances = self.get_instances()
-        if user_name is None:
-            user_name = os.environ['USER']
-        if df is None:
-            df = UsageLedger(self.usage_history).read()
+    def get_running_sessions(self, user_name):
+        sessions = []
+        for instance in self.get_instances():
 
-        nodes = []
-        total_cost = 0.0
-        for instance in instances:
-            
             if self.get_instance_name(instance) in self.account['protected_nodes']:
                 continue
 
@@ -1126,16 +1114,30 @@ class AWS(Cloud):
                 running_time = datetime.now(timezone.utc) - instance.launch_time
                 instance_unit_cost = self.get_unit_price_instance(instance)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                total_cost = total_cost + self.unrecorded_running_cost(
-                    df, instance.instance_id, instance.launch_time, running_cost)
-                nodes.append([self.get_instance_name(instance),
-                                    instance.state['Name'], 
-                                    instance.instance_type, 
-                                    instance.instance_id,
-                                    running_time,
-                                    running_cost])
+                sessions.append({'id': instance.instance_id, 'start': instance.launch_time, 'cost': running_cost,
+                                 'row': [self.get_instance_name(instance),
+                                         instance.state['Name'],
+                                         instance.instance_type,
+                                         instance.instance_id,
+                                         running_time,
+                                         running_cost]})
+        return sessions
+
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
+        '''
+        Live cost of the user's running instances that the usage history does
+        not already hold (see unrecorded_running_cost). Pass df when the PKL
+        is locked by a UsageLedger, so it is not read again by path.
+        '''
+        if user_name is None:
+            user_name = os.environ['USER']
+        if df is None:
+            df = UsageLedger(self.usage_history).read()
+        sessions = self.get_running_sessions(user_name)
+        total_cost = sum(self.unrecorded_running_cost(df, s['id'], s['start'], s['cost'])
+                         for s in sessions)
         if verbose == True:
-            print(tabulate(nodes, headers=['Name', 'Status', 'Type', 'Instance ID', 'ElapsedTime', 'RunningCost']))
+            print(tabulate([s['row'] for s in sessions], headers=['Name', 'Status', 'Type', 'Instance ID', 'ElapsedTime', 'RunningCost']))
 
         return total_cost
 

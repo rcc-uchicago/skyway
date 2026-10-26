@@ -650,6 +650,53 @@ class TestGetRunningCost(GCPTestCase):
         cost = self._run({'lastStartTimestamp': self._LAST_START})
         self.assertAlmostEqual(cost, 0.2, places=6)
 
+    def _spending(self, rows):
+        self._write_ledger(rows)
+        self.gcp.get_budget = MagicMock(return_value=100.0)
+        self.gcp.get_cost_and_usage_from_db = MagicMock(
+            return_value=(sum(r[5] for r in rows), 0.0))
+        node = _make_node()
+        node.extra['creationTimestamp'] = self._CREATED
+        node.extra['selfLink'] = (
+            'https://www.googleapis.com/compute/v1/projects/test-project'
+            '/zones/us-central1-b/instances/test-node')
+        self.gcp.driver.list_nodes.return_value = [node]
+        self.gcp._raw_instance_cache = {}
+        self.gcp.driver.connection.request.return_value = MagicMock(
+            object={'lastStartTimestamp': self._LAST_START})
+        self.gcp.get_unit_price_instance = MagicMock(return_value=0.1)
+        with patch('skyway.cloud.gcp.datetime') as mock_dt:
+            mock_dt.now.return_value = self._NOW
+            mock_dt.strptime = datetime.strptime
+            return self.gcp.get_spending('testuser')
+
+    def test_spending_splits_a_running_session_into_spent_and_reserved(self):
+        """2 h into a session projected at $1.00 (10 h): $0.20 spent, $0.80
+        reserved, on top of $5 of finished sessions."""
+        budget, spent, reserved, balance = self._spending([
+            ['testuser', 'node-id-1', 'n1-standard-2', self._LAST_START,
+             '2024-01-08T10:00:00.000000+0000', 1.0, 94.0],
+            ['testuser', 'node-id-1', 'n1-standard-2', self._CREATED,
+             '2024-01-01T10:00:00.000000+0000', 5.0, 95.0]])
+        self.assertAlmostEqual(spent, 5.2, places=6)
+        self.assertAlmostEqual(reserved, 0.8, places=6)
+        self.assertAlmostEqual(balance, 94.0, places=6)
+
+    def test_spending_of_a_session_past_its_projection_is_all_spent(self):
+        budget, spent, reserved, balance = self._spending([
+            ['testuser', 'node-id-1', 'n1-standard-2', self._LAST_START,
+             '2024-01-08T01:30:00.000000+0000', 0.15, 99.85]])
+        self.assertAlmostEqual(spent, 0.2, places=6)
+        self.assertEqual(reserved, 0.0)
+        self.assertAlmostEqual(balance, 99.8, places=6)
+
+    def test_spending_of_an_unrecorded_session_is_all_spent(self):
+        budget, spent, reserved, balance = self._spending([
+            ['testuser', 'node-id-1', 'n1-standard-2', self._CREATED,
+             '2024-01-01T10:00:00.000000+0000', 5.0, 95.0]])
+        self.assertAlmostEqual(spent, 5.2, places=6)
+        self.assertEqual(reserved, 0.0)
+
     def test_skips_node_with_no_usable_timestamp(self):
         node = _make_node()
         node.extra['creationTimestamp'] = None

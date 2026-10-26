@@ -311,16 +311,66 @@ class Cloud():
         no row (started outside Skyway) counts in full, and one that outlives
         its projection counts the excess.
         """
-        if df is None or df.empty:
-            return running_cost
-        idx = self._find_session_row(df, instance_id, session_start)
-        if idx is None:
-            return running_cost
-        try:
-            recorded = float(df.loc[idx, 'Cost'])
-        except (TypeError, ValueError):
+        recorded = self._recorded_session_cost(df, instance_id, session_start)
+        if recorded is None:
             return running_cost
         return max(0.0, running_cost - recorded)
+
+    def _recorded_session_cost(self, df, instance_id, session_start):
+        """Cost the ledger holds for the session that began at session_start, or None."""
+        if df is None or df.empty:
+            return None
+        idx = self._find_session_row(df, instance_id, session_start)
+        if idx is None:
+            return None
+        try:
+            return float(df.loc[idx, 'Cost'])
+        except (TypeError, ValueError):
+            return None
+
+    def get_running_sessions(self, user_name):
+        """
+        The user's running instances, as dicts with 'id', 'start' (the start
+        of the current session), 'cost' (live cost so far) and 'row' (the
+        line get_running_cost prints). None if the backend cannot list them,
+        in which case get_spending falls back to get_running_cost.
+        """
+        return None
+
+    def get_spending(self, user_name):
+        """
+        Return (budget, spent, reserved, balance) for user_name.
+
+        spent    -- finished sessions, plus the live cost of running ones so far
+        reserved -- what is left of each running session's cost projected to
+                    its walltime: held back so new launches cannot overdraw
+        balance  -- budget - spent - reserved, the same balance the budget
+                    check in create_nodes uses
+
+        The ledger records a running session at its projected cost; this
+        splits that into the part already spent and the part still reserved.
+        A session that has outrun its projection is all spent, and one with no
+        row (started outside Skyway) counts as spent in full.
+        """
+        budget = float(self.get_budget(user_name=user_name, verbose=False))
+        recorded, _ = self.get_cost_and_usage_from_db(user_name=user_name)
+        recorded = float(recorded)
+        sessions = self.get_running_sessions(user_name)
+        if sessions is None:
+            running = float(self.get_running_cost(verbose=False, user_name=user_name))
+            return budget, recorded + running, 0.0, budget - recorded - running
+
+        df = UsageLedger(self.usage_history).read()
+        spent, reserved = recorded, 0.0
+        for session in sessions:
+            live = session['cost']
+            projected = self._recorded_session_cost(df, session['id'], session['start'])
+            if projected is None:
+                spent += live
+            else:
+                spent += live - projected
+                reserved += max(0.0, projected - live)
+        return budget, spent, reserved, budget - spent - reserved
 
     def get_usage_history_from_db(self, user_name):
         '''
