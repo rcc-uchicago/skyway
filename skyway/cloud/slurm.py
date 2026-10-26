@@ -256,6 +256,9 @@ class SLURMCluster(Cloud):
         create several nodes (aka instances) given a list of node names using salloc
         for SLURM it is a wrapper of salloc
         '''
+        if not self.check_active():
+            return
+
         user_name = os.environ['USER']
         user_budget = self.get_budget(user_name=user_name, verbose=False)
         usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)

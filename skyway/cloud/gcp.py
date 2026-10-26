@@ -303,6 +303,18 @@ class GCP(Cloud):
         }
         return state_map.get(tpu_node.state, 'unknown')
 
+    def get_instance_service_account(self):
+        '''
+        Service account attached to the VMs and TPU nodes this account creates.
+
+        'instance_service_account' in the account YAML should name an account
+        with only the roles jobs need (storage, logging, Vertex AI), so that a
+        user on an instance cannot create more instances with its credentials.
+        Without the key the instances get 'service_account', the account
+        Skyway itself authenticates with.
+        '''
+        return self.account.get('instance_service_account') or self.account['service_account']
+
     def _create_tpu_node(self, node_name, node_cfg, zone, user_name, ssh_key_metadata):
         from google.cloud import tpu_v2
         node = tpu_v2.Node()
@@ -322,6 +334,12 @@ class GCP(Cloud):
         node.network_config = network_config
         node.metadata = {'ssh-keys': ssh_key_metadata}
         node.labels = {'user': user_name, 'node_name': node_name}
+        # without a service account the TPU VM runs as the project's default
+        # Compute Engine service account
+        if self.account.get('instance_service_account'):
+            node.service_account = tpu_v2.ServiceAccount(
+                email=self.account['instance_service_account'],
+                scope=['https://www.googleapis.com/auth/cloud-platform'])
         parent = self._tpu_parent(zone)
         request = tpu_v2.CreateNodeRequest(parent=parent, node_id=node_name, node=node)
         operation = self.tpu_client.create_node(request=request)
@@ -594,6 +612,9 @@ class GCP(Cloud):
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
         self.capacity_exhausted = False
+        if not self.check_active():
+            return
+
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -712,7 +733,7 @@ class GCP(Cloud):
                                                             ex_network=network,
                                                             ex_subnetwork=subnet,
                                                             ex_service_accounts=[{
-                                                                'email': self.account['service_account'],
+                                                                'email': self.get_instance_service_account(),
                                                                 'scopes': scopes
                                                             }],
                                                             ex_labels={'goog-ec-src': 'vm_add-gcloud', 'node_name': node_name, 'user': user_name},
@@ -1018,6 +1039,9 @@ class GCP(Cloud):
         restart all the nodes (instances) given the list of node names
         node_names = list of node names as strings
         '''
+        if not self.check_active():
+            return
+
         if isinstance(node_names, str): node_names = [node_names]
         if isinstance(IDs, str): IDs = [IDs]
 

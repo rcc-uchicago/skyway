@@ -174,6 +174,9 @@ class AWS(Cloud):
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
         self.capacity_exhausted = False
+        if not self.check_active():
+            return
+
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -634,6 +637,9 @@ class AWS(Cloud):
         restart all the nodes (instances) given the list of node names
         node_names = list of node names as strings
         '''
+        if not self.check_active():
+            return
+
         if isinstance(node_names, str): node_names = [node_names]
         if isinstance(IDs, str): IDs = [IDs]
 
