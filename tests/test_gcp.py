@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for the GCP backend.
 All cloud API calls are mocked — no credentials or live instances needed.
@@ -354,6 +357,30 @@ class TestCreateNodes(GCPTestCase):
         printed = ' '.join(str(c) for c in mock_print.call_args_list)
         self.assertNotIn('STOCKOUT', printed)
         self.assertIn('out of capacity', printed)
+
+    def _attached_service_account(self):
+        return self.gcp.driver.create_node.call_args.kwargs['ex_service_accounts'][0]['email']
+
+    def test_attaches_instance_service_account(self):
+        """A VM must run as instance_service_account, not as the account
+        Skyway authenticates with, so it cannot create more instances."""
+        self.gcp.account['instance_service_account'] = 'skyway-vm@project.iam.gserviceaccount.com'
+        self._run_create_nodes()
+        self.assertEqual(self._attached_service_account(),
+                         'skyway-vm@project.iam.gserviceaccount.com')
+
+    def test_falls_back_to_service_account(self):
+        self._run_create_nodes()
+        self.assertEqual(self._attached_service_account(),
+                         'ci@project.iam.gserviceaccount.com')
+
+    def test_inactive_account_creates_nothing(self):
+        self.gcp.account['active'] = False
+        with patch('builtins.print'):
+            nodes = self.gcp.create_nodes('t1', ['test-node'],
+                                          need_confirmation=False, walltime='00:30:00')
+        self.assertIsNone(nodes)
+        self.gcp.driver.create_node.assert_not_called()
 
 
 class TestCreateNodesInterrupted(GCPTestCase):

@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
 import os
 import sys
 import yaml
@@ -17,7 +20,7 @@ from datetime import datetime, timezone
 from io import StringIO
 import argparse
 
-# export SKYWAYROOT=/project/rcc/trung/skyway-github
+# export SKYWAYROOT=/path/to/skyway
 #./skyway_batch.py --account=rcc-aws --constraint=t1 --walltime=01:00:00 --script=run.sh
 
 class InstanceDescriptor:

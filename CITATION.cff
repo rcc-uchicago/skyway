@@ -1,0 +1,41 @@
+cff-version: 1.2.0
+message: "If you use Skyway in your work, please cite it as below."
+title: "Skyway"
+abstract: >-
+  Skyway is a Python package and a set of Slurm-like commands that allow
+  researchers to burst computing workloads from on-premises HPC clusters to
+  commercial clouds (AWS, Azure, GCP and OCI), with per-user budgets and
+  usage accounting for cloud account holders.
+type: software
+authors:
+  - family-names: Nguyen
+    given-names: Trung Dac
+    affiliation: "Research Computing Center, The University of Chicago"
+  - family-names: Peng
+    given-names: Yuxing
+    affiliation: "Research Computing Center, The University of Chicago"
+repository-code: "https://github.com/rcc-uchicago/skyway"
+url: "https://cloud-skyway.rcc.uchicago.edu/"
+license: BSD-3-Clause
+keywords:
+  - cloud computing
+  - HPC
+  - bursting to cloud
+  - Slurm
+preferred-citation:
+  type: conference-paper
+  title: "Skyway: A Seamless Solution for Bursting Workloads from On-Premises HPC Clusters to Commercial Clouds"
+  authors:
+    - family-names: Peng
+      given-names: Yuxing
+    - family-names: Skone
+      given-names: Jonathan
+    - family-names: Christ
+      given-names: Callista
+    - family-names: Runesha
+      given-names: Hakizumwami
+  collection-title: "Practice and Experience in Advanced Research Computing 2021: Evolution Across All Dimensions (PEARC '21)"
+  publisher:
+    name: "ACM"
+  year: 2021
+  doi: "10.1145/3437359.3465607"

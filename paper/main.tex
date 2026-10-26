@@ -1,0 +1,577 @@
+%\documentclass{article}
+\documentclass[3p,amsmath,amssymb,unsortedaddress]{elsarticle}
+\usepackage{dirtree}
+\usepackage{hyperref}
+\usepackage{epstopdf}
+\usepackage{tcolorbox}
+\usepackage{graphicx} % Required for inserting images
+\usepackage{listings}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{fit,arrows.meta,backgrounds,calc}
+\hypersetup{colorlinks=true, linkcolor=codekw, citecolor=codekw, urlcolor=codekw}
+
+% Listings: one style for all code, captions on top as for the tables
+\definecolor{codebg}{gray}{0.965}
+\definecolor{coderule}{gray}{0.55}
+\definecolor{codenum}{gray}{0.55}
+\definecolor{codekw}{RGB}{0,62,138}
+\definecolor{codecomment}{RGB}{96,96,96}
+\definecolor{codestring}{RGB}{163,21,21}
+\definecolor{codedirective}{RGB}{0,110,70}
+\lstdefinestyle{skyway}{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  frame=tb, framerule=0.6pt, rulecolor=\color{coderule},
+  framexleftmargin=1.6em, xleftmargin=1.6em, framesep=4pt,
+  numbers=left, numberstyle=\tiny\color{codenum}, numbersep=8pt,
+  keywordstyle=\color{codekw}\bfseries,
+  commentstyle=\color{codecomment}\itshape,
+  stringstyle=\color{codestring},
+  emphstyle=\color{codekw}\bfseries,
+  columns=fullflexible, keepspaces=true,
+  showstringspaces=false, breaklines=true, upquote=true,
+  captionpos=t, aboveskip=1.2ex, belowskip=1.2ex
+}
+\lstset{style=skyway}
+% Slurm-style job scripts: highlight the #SBATCH directives and the skyway_ commands
+\lstdefinelanguage{jobscript}{
+  language=bash,
+  deletecomment=[l]\#,
+  deletekeywords={env},
+  morecomment=[l][\color{codedirective}]{\#SBATCH},
+  morecomment=[l][\color{codecomment}\itshape]{\#!},
+  emph={skyway_transfer,skyway_batch}
+}
+% A command typed at the prompt of the login node
+% Account configuration files: comments and quoted strings
+\lstdefinelanguage{yaml}{
+  morecomment=[l]{\#},
+  morestring=[b]',
+  sensitive=true
+}
+% A terminal session: commands and their output
+\lstdefinestyle{terminal}{
+  style=skyway, language=bash, numbers=none,
+  xleftmargin=0.6em, framexleftmargin=0.6em,
+  keywordstyle={}, commentstyle={}, stringstyle={},
+  emph={skyway_usage,skyway_budget}
+}
+\lstdefinestyle{prompt}{
+  style=skyway, language=bash, numbers=none, frame=none,
+  xleftmargin=1.6em, framexleftmargin=0.6em,
+  emph={skyway_batch}
+}
+\captionsetup[lstlisting]{font=small, labelfont=bf, labelsep=colon, skip=4pt}
+
+% Table helpers: command names, account-file keys, group headings
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcommand{\key}[1]{\texttt{\small #1}}
+\newcommand{\tablegroup}[2]{\multicolumn{#1}{@{}l}{\rule{0pt}{2.6ex}\textit{#2}}\\[0.3ex]}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+
+% Define a custom floating environment for directory trees
+\tcbuselibrary{skins}
+\newtcolorbox[use counter=lstlisting, list inside=dirlist]{dirlisting}[2][]{%
+  float=htb, % behaves like figure
+  enhanced, sharp corners,
+  colback=codebg, colframe=coderule,
+  boxrule=0pt, toprule=0.6pt, bottomrule=0.6pt,
+  left=1.6em, right=4pt, top=4pt, bottom=4pt,
+  fontupper=\small,
+  title={\textbf{Listing~\thetcbcounter:} #2},
+  attach boxed title to top center={yshift=0pt, yshifttext=0pt},
+  boxed title style={empty, top=0pt, bottom=4pt},
+  coltitle=black, fonttitle=\small,
+  before skip=1.5ex, after skip=1.5ex,
+  label={#1}
+}
+
+
+\title{Skyway 2.0: A Versatile Platform that Democratizes Cloud Computing for Researchers}
+\author{Trung Dac Nguyen}
+\author{Hakizumwami Birali Runesha\corref{author}}
+\address{Research Computing Center, University of Chicago, Chicago, IL 60637, USA}
+\cortext[author] {Corresponding author.\\\textit{E-mail address:} runesha@uchicago.edu}
+
+
+\begin{document}
+
+\begin{abstract}
+As AI workloads accelerate, universities face rapidly growing computational demands that exceed the capacity of on-premises HPC systems.  Commercial clouds offer scalable resources, yet adoption in academia remains limited, not only due to cost, but because of the steep learning curve of cloud platforms and the difficulty of sharing one cloud account, and its budget, among the members of a research group. Skyway, developed at the University of Chicago, lowers these barriers by letting researchers run jobs on commercial cloud nodes with Slurm-like commands from their HPC login node, without using the cloud consoles or SDKs. Skyway provisions cloud instances, runs jobs, stops the instances when the jobs complete, and lets cloud account holders allocate the budget of an account to individual group members, whose requests are checked against their remaining balance before any node is provisioned. Skyway 2.0 offers a command-line tool and a web interface built on an extensible Python API, with backends for Google Cloud, AWS, Microsoft Azure, Oracle OCI and on-premises Slurm clusters. In this paper, we describe the design and implementation of Skyway 2.0, including its per-user accounting and the trust model it assumes, its deployment as a software module on an HPC cluster, and its use in production by six research groups on Google Cloud for both traditional simulations and AI workloads.
+%Skyway is a flexible platform that allows users to offload HPC workloads to commercial clouds through a unified application programming interface (API). In the 2.0 version, we redesign the platform and extend its features to improve the quality of service for three categories of users. For end-users, Skyway Dashboard provides a graphical user interface (GUI) tool that allows users to select cloud accounts and resources and manage running jobs in real time. For admins and cloud account holders, Skyway provides a command line interface (CLI) tool, which helps monitor and control cloud account usage, balance, and budget for individual users. The CLI tool can be used by end-users who find the batch mode to be more efficient in certain workflows. Finally, for developers, Skyway offers a Python API that is easy to extend and re-implement to support and manage multiple cloud vendor accounts including those on HPC facilities, to add cloud-specific features, and to define custom workflows to burst to the cloud.  We discuss in detail the implementation and showcase typical applications enabled by the new Skyway 2.0 platform.
+\end{abstract}
+
+\begin{keyword}
+%% keywords here, in the form: keyword \sep keyword
+Cloud computing; HPC; bursting to cloud; Python API
+\end{keyword}
+
+
+\maketitle
+
+\section{Introduction}
+Cloud computing has become a popular choice for enterprises and institutions
+thanks to its elasticity and flexibility \cite{Marathe2013}. For high performance computing (HPC) facilities,
+the ability to provide cloud resources in tandem with traditional on-premises resources,
+is highly desirable.  Cloud computing offers highly elastic resources on demand,
+e.g. a large amount of computing resources for a short period of time, and provides users
+with a wide variety of custom hardware specialized for their projects. Moreover, cluster
+management tools such as Amazon AWS ParallelCluster \cite{ParallelCluster}
+and Azure CycleCloud \cite{CycleCloud} aim to make the deployment and management of cloud HPC clusters effortless.
+Many other mainstream cloud providers such as Google GCP or Oracle OCI
+have similar cloud HPC infrastructures and capabilities.  Cloud credit providers
+such as the NSF CloudBank program \cite{CloudBank2021} and NIH STRIDES initiatives \cite{STRIDES} also allow user access
+to the requested cloud resources at run time, essentially invoking on the commercial cloud backend APIs.
+
+Several barriers remain that prevent HPC users from combining
+cloud resources in their practical use. While it may be straightforward
+to deploy an HPC cluster in the cloud, the customization and
+administration of the cluster still require professional skills,
+technical expertise and privileges at the level of HPC admins. 
+Open-source platforms such as OpenStack \cite{OpenStack} are geared towards HPC admins
+and developers rather than to end users, causing unnecessary difficulties
+for the latter to use cloud resources the way they are used to with on-premises.
+For example, users accustomed to working on-premises might find
+the migration of workloads and data difficult and inconvenient,
+as they have to adapt to new runtime environments, directory paths,
+software modules, and data management hurdles \cite{Yuxing2021}. Recently developed tools
+such as SkyPilot \cite{SkyPilot2023,Skypilot} are helpful for end users to get direct access to cloud resources,
+with the credentials of their own cloud accounts.
+These tools, however, are designed for individual users and developers rather than for institutional HPC facilities,
+where principal investigators, who are also cloud account holders,
+need to allocate the budgets of their cloud accounts to individual group members and keep track of their usage (Section \ref{sec:related}).
+
+To leverage the assets of both on-premises and cloud resources, the
+Research Computing Center (RCC) at The University of Chicago
+has developed a hybrid HPC-cloud platform, named Skyway, that allows
+our users to burst HPC workloads to commercial clouds. In Skyway 1.0 \cite{Yuxing2021},
+cloud resources are integrated into the on-prem HPC ecosystem,
+Midway, as extended Slurm \cite{Slurm2003} partitions. As a result, we combined
+the advantages of both on-premises and cloud solutions to a solution
+that provides HPC users with a single unified environment from which they
+can submit their workloads to different platforms seamlessly and
+with minimal effort.  In the present version (2.0),  Skyway is independent of
+the HPC ecosystem and can be installed and configured either by HPC admins,
+or by end users. At the time of writing, Skyway 2.0 supports mainstream commercial
+cloud vendors Amazon AWS, Microsoft Azure, Google GCP and Oracle Cloud,
+as well as on-premises Slurm clusters,
+and provides a unified Python API that is easy to customize and extend.
+
+The main contributions of this work are:
+\begin{itemize}
+    \item Per-user budgets within a shared institutional cloud account: cloud account holders allocate the budget of the account to the members of their group, and every request is checked against the projected cost of its full walltime before a node is provisioned (Section \ref{sec:accounting}).
+    \item Usage accounting that does not wait for the billing data of the cloud vendor: every session is recorded in the usage history of the account as it starts and ends, and the sessions that end outside of Skyway are corrected afterwards with the stop times reported by the cloud vendor.
+    \item Budget enforcement from outside the cloud nodes, since users have root privileges on their nodes and can cancel the walltime shutdown.
+    \item A vendor-neutral, object-oriented Python API with backends for four commercial cloud vendors and on-prem Slurm clusters, on which Slurm-like commands and a web dashboard are built, and its deployment in production as a software module on the Midway3 cluster.
+\end{itemize}
+We also state the trust model under which the per-user budgets hold, and the costs they do not cover (Section \ref{sec:limitations}).
+
+\section{Related work}
+\label{sec:related}
+Skyway lies between three groups of tools: those that build HPC clusters in the cloud or extend a scheduler with cloud nodes, those that run tasks and workflows on cloud resources from Python, and those that manage the allocations and the accounting of research computing resources. Table \ref{tab:related} compares Skyway with the tools that provision cloud resources.
+
+\paragraph{Cloud HPC clusters and cloud bursting}
+AWS ParallelCluster \cite{ParallelCluster}, Azure CycleCloud \cite{CycleCloud} and the Google Cloud Cluster Toolkit \cite{ClusterToolkit} deploy a complete HPC cluster, typically with Slurm, in an account of a single cloud vendor. The cluster is separate from the on-prem cluster, and it is built and administered by HPC admins, or by users with the skills of HPC admins. Slurm itself can add cloud nodes to a cluster on demand through its power saving mechanism \cite{SlurmElastic}, with scripts written by the site for each vendor; the usage is then limited in core-hours through the Slurm accounting, rather than in dollars per user. HTCondor Annex \cite{HTCondorAnnex} similarly extends an existing HTCondor pool with cloud instances for a given lease time. Skyway 1.0 \cite{Yuxing2021} followed the cloud-bursting approach, with cloud nodes as extended Slurm partitions; Skyway 2.0 instead manages the cloud nodes directly, so that it does not depend on the configuration of the on-prem scheduler.
+
+\paragraph{Running tasks on cloud resources from Python}
+SkyPilot \cite{SkyPilot2023,Skypilot} runs AI and batch jobs on many cloud vendors and on Kubernetes clusters, and chooses the cheapest location with available capacity. Each user runs it with the credentials of their own cloud accounts. Parsl \cite{Parsl2019} and Globus Compute (formerly funcX) \cite{funcX2020} run Python functions and workflows on HPC clusters and clouds, with providers for the cloud vendors and for the common schedulers. These tools target users and developers who write their workflows in Python or in a task description, whereas Skyway targets users of an HPC cluster with existing job scripts. Apache Libcloud \cite{ApacheLibcloud} provides a unified Python interface to many cloud providers, and is used by Skyway on GCP. Mithril \cite{Mithril} is a commercial GPU cloud that allocates its instances through bids, with an SDK to request and monitor them.
+
+\paragraph{Allocations and accounting}
+NSF CloudBank \cite{CloudBank2021} provides commercial cloud accounts paid from NSF credits, with a portal to monitor the spending of each account. Jetstream2 \cite{Jetstream2021} is an NSF-funded research cloud, whose allocations are made through ACCESS \cite{ACCESS2023}. On HPC clusters, ColdFront \cite{ColdFront2021} manages the allocations of the resources of a center to research groups, and Open XDMoD \cite{XDMoD2015} reports the usage of the resources from the accounting data of the scheduler. Open OnDemand \cite{OnDemand2018} gives web access to HPC clusters, and is a natural front end for Skyway (Section \ref{sec:conclusion}). These tools allocate and report usage at the level of a project or an account; Skyway adds the allocation of the budget of a cloud account to the members of a group, and checks it before every node is provisioned.
+
+\begin{table}[ht!]
+  \centering
+  \caption{Comparison of Skyway with the tools that provision commercial cloud resources.}
+  \label{tab:related}
+  \small
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.3cm} L L L L@{}}
+    \toprule
+    \textbf{Tool} & \textbf{Cloud vendors} & \textbf{Budget control} & \textbf{Relation to on-prem HPC} & \textbf{Set up by} \\
+    \midrule
+    ParallelCluster, CycleCloud, Cluster Toolkit & One (AWS, Azure, GCP) & Vendor budgets for the account & Separate cluster & HPC admins \\
+    Slurm cloud bursting & Any, with site scripts & Core-hour limits in Slurm accounting & Same scheduler & HPC admins \\
+    HTCondor Annex & AWS & Lease time & Same HTCondor pool & Users or admins \\
+    SkyPilot & Many, and Kubernetes & None & Separate & Each user \\
+    Parsl, Globus Compute & Several, via providers & None & Same Python workflow & Users or developers \\
+    CloudBank portal & AWS, Azure, GCP, IBM & Per account & Separate & CloudBank \\
+    Skyway 2.0 & AWS, Azure, GCP, OCI, and Slurm & Per user, in dollars, checked before provisioning & Same login node and job scripts & HPC admins \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{Design objectives}
+\label{sec:design}
+At the high level, we design Skyway 2.0 to achieve the following objectives:
+\begin{itemize}
+    \item HPC users can submit calculations to cloud nodes with minimal changes to the existing batch job scripts.
+    \item Supported cloud accounts include those from commercial cloud vendors, from cloud credit providers (NSF CloudBank and NIH STRIDES) and allocations on other HPC facilities (e.g. through the NSF ACCESS program \cite{ACCESS2023}).
+    \item Cloud account holders can monitor usage and balance and distribute the budget of their cloud accounts to multiple group members.
+    \item HPC administrators and end users can install and configure Skyway to use their cloud accounts easily either within on-prem environments or in their own space.
+    \item Developers can easily extend the code base in the provided object-oriented framework.
+\end{itemize}
+
+We generalize the term \textit{resource providers} to refer to public cloud providers (i.e., commercial cloud vendors) and private cloud providers (i.e., remote HPC facilities and on-prem resources). A cloud account refers to the information that a user needs to run their calculation on compute nodes in the cloud. In the present report, we use the terms cloud nodes, cloud instances, and virtual machines (VMs) interchangeably.
+
+At the technical level, Skyway 2.0 has the following features:
+\begin{itemize}
+    \item Lightweight: There is a single base class \texttt{Cloud} that provides the API to interact with the resource providers. For commercial cloud vendors, Skyway invokes their Python SDKs to manage cloud resources: Boto3 for AWS, the Azure management libraries (\texttt{azure-mgmt-compute} and \texttt{azure-mgmt-network}) for Azure, the \texttt{oci} SDK for OCI, and Apache Libcloud together with the Cloud TPU client for GCP. For HPC clusters, Skyway invokes the available resource manager, typically Slurm. Each resource provider class derived from \texttt{Cloud} overrides the API to provide the required functionalities.
+    \item Infrastructure independent: The dependencies on the infrastructure, software stack and other Python packages are kept at the minimum. Skyway is configured with plain YAML files and does not need a database server or a daemon.
+    \item File-based accounting: The usage history and balance of a cloud account are stored as a pandas \cite{pandas2010} \texttt{DataFrame} serialized with Python pickle (\texttt{usage-<account>.pkl}). The file can be placed in a shared folder so that every installation of Skyway that uses the same cloud account writes to a single usage history. The file is shared state without a server; Section \ref{sec:limitations} discusses the consequences.
+\end{itemize}
+
+Each vendor class implements the API of the base class: listing the node types of the account and their hourly prices; listing the running and stopped nodes with the users who created them; creating nodes with a given node type, walltime, image and location; connecting to a node, running commands on it and transferring data in and out; stopping, restarting and terminating nodes; and reporting the budget, usage and balance of a user. The static method \texttt{Cloud.create()} instantiates the class of a vendor by its name. The base class provides the functionalities that are common to all the vendors, such as releasing a node as soon as a batch job is done, updating the budget of a user, closing the usage records of finished sessions, and checking whether a user is an admin of the account.
+
+\subsection{Usage accounting and budget enforcement}
+\label{sec:accounting}
+Each cloud account has its own usage history, with one row per session of an instance and the columns \texttt{User}, \texttt{InstanceID}, \texttt{InstanceType}, \texttt{Start}, \texttt{End}, \texttt{Cost} and \texttt{Balance}. The usage of a user is the sum of \texttt{Cost} over their completed sessions, the running cost is the cost of their open sessions computed from the elapsed time of their instances, and the remaining balance is their budget, given in the account configuration file, minus their usage and running cost. Each session is thus counted once: by its elapsed cost while it is open, and by its recorded cost once it is closed. It is important to note that the usage history serves only for bookkeeping purposes and for setting the usage quota of individual users. The cloud account holders are responsible for the actual billing and service charges from the cloud vendors with their use.
+
+The usage history is maintained as follows:
+\begin{itemize}
+    \item Before provisioning a node, Skyway reports the estimated cost of the request (the walltime times the hourly price of the node type) and the remaining balance of the user, and declines the request if the balance is insufficient.
+    \item When a session starts, that is, when a node is created or restarted, a row is added with the projected end time and cost for the full walltime.
+    \item When a session is ended by Skyway, that is, when a node is stopped, terminated, or released at the end of a batch job, the row is closed with the actual end time, and the cost is recomputed from the actual runtime.
+    \item A session that ends without Skyway, for instance when the walltime is reached and the node powers itself off, keeps its projection. The next restart or termination of the node records the actual stop time reported by the cloud vendor, and admins can reconcile the remaining rows with \texttt{skyway\_usage -{}-reconcile}.
+\end{itemize}
+
+The walltime is enforced on the node itself with a scheduled \texttt{shutdown}, specified at boot through the startup script (GCP) or user data (AWS) and again via SSH once the node is up. When a job completes either before, or by the requested walltime, Skyway stops the instance so that the data on the instance is preserved. The walltime shutdown protects users against instances that are left running by mistake, but it is not a security boundary: users have root privileges on their nodes, and can cancel or reschedule the shutdown. The budget is therefore enforced from outside the nodes, where users cannot interfere with it. The \texttt{skyway\_watchdog} tool, run periodically by admins (e.g. from cron), computes the running cost of every instance from its launch time reported by the cloud vendor, and terminates all the instances of the users with no balance left. While a node is running, its cost is counted from its actual runtime, so a node kept running past its walltime is terminated once its user has used up their budget. A session that the user ends from within the node keeps its projected cost until it is reconciled by the admins, as described above.
+
+Cloud account holders allocate the budget of their account to group members with \texttt{skyway\_budget}, which updates the account configuration file and logs every adjustment. The account configuration file can list the account admins, who are the only users allowed to change budgets and to repair the usage history (\texttt{skyway\_history}, \texttt{skyway\_usage -{}-reconcile}). Admins are identified from the login of the process rather than from environment variables, which any user can set. All the commands that rewrite the usage history support a dry run and save a timestamped backup before writing.
+
+\subsection{Budget warnings for users and admins}
+The cloud vendors offer budget alerts, such as AWS Budgets and the budget alerts of GCP billing, that notify the cloud account holders, or the billing administrators, when the spending of the whole account reaches a threshold. These alerts are based on the billing data of the vendor, which become available with some delay, and do not tell which user of the account is responsible for the spending. The warnings of Skyway are complementary: they are addressed to the users of the account and to the Skyway admins, and they are computed from the usage history and the running cost of each user, without waiting for the billing data.
+
+\begin{itemize}
+    \item Users cannot get an instance if their budget is not enough. Every time a user requests a new node or restarts a stopped one, Skyway computes the projected cost of the request, that is, the walltime times the hourly price of the node type, and declines the request if the available balance of the user does not cover it. The user is shown their budget, their usage including the running cost of their instances, and their available balance, so the warning comes at the moment it matters, before any cost is incurred. At any time, \texttt{skyway\_usage} shows the same information, and the cost of each job with \texttt{-{}-byjob}.
+    \item At every run, \texttt{skyway\_watchdog} writes a warning for each user whose total cost, including the running cost of their instances, reaches the warning threshold of the vendor in \texttt{cloud.yaml} (90\% of the budget by default, or set with \texttt{-{}-warn-threshold}). The warning lists the running instances of the user with their elapsed times and running costs, so that the admins can contact the user. Since new requests are already limited by the budget, the watchdog matters mostly for nodes kept running past their walltime. Once the balance of a user is negative, the watchdog terminates all their instances and logs each termination with its actual cost. When the watchdog is run from cron, its log reaches the admins, e.g. through the cron mail. The option \texttt{-{}-dry-run} reports the instances that would be terminated, without terminating them.
+    \item When the admins raise the budget of a user in response to a warning, \texttt{skyway\_budget} records the time of the adjustment, the old and new budgets, the admin who made it and an optional note. With \texttt{-{}-history}, users and admins can trace every change to a budget.
+\end{itemize}
+
+\subsection{Security model and limitations}
+\label{sec:limitations}
+Skyway runs as the user who invokes it, on the login node, without a privileged service (Section \ref{sec:design}). The Skyway admins and the cloud account holders are trusted, and the billing data of the cloud vendor are the reference for the actual spending. The users are trusted to cooperate with the members of their group, who share the same cloud account, but not across groups. Since the users have root privileges on their nodes, nothing that runs on a node is relied on to enforce a budget.
+
+Between groups, the isolation relies on the file permissions of the login node. At UChicago, each cloud account has its own Linux group, the account configuration files are read-only for that group, and the users have no access to the credentials of the central Skyway account. Within a group, the budgets hold against users who use the Skyway tools, which check every request, restrict the admin tools to the account admins, and log every budget change, while the watchdog terminates over-budget nodes from outside. They are, however, an administrative control rather than a security boundary, with the following limitations:
+\begin{itemize}
+    \item Credentials and node identity: a user who can read the credentials of a cloud account can call the API of the vendor directly. On GCP, the nodes run under the service account of Skyway with the \texttt{cloud-platform} scope (Section \ref{sec:genai}), so root on a node can obtain a token from the metadata server and act with the roles of Skyway. Such use lacks the user label (GCP) or tag (AWS) that Skyway sets on its nodes, and is recorded in the audit logs of the vendor: it can be detected, but not prevented.
+    \item Usage history: the file is written by the commands that the users run, so it must be writable by the group, and it is updated without a file lock, so two concurrent updates can overwrite each other's rows.
+    \item Remote access: all the users of a cloud account share one SSH key pair, and can log in to each other's nodes.
+    \item Scope: a budget covers the compute time of the instances at the prices in \texttt{cloud.yaml}. Discounts and credits, the disks of stopped instances, persistent storage, data transfer out of the cloud, and services billed per request, such as Vertex AI, are not counted.
+\end{itemize}
+The hard limit on the spending of an account therefore remains with the budget alerts and spending limits of the vendor and of the credit programs. Table \ref{tab:hardening} lists the steps that address these limitations.
+
+\begin{table}[ht!]
+  \centering
+  \caption{Limitations of the present version, and the steps that address them in the configuration of a deployment and in the code of Skyway.}
+  \label{tab:hardening}
+  \small
+  \renewcommand{\arraystretch}{1.2}
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.4cm} L L@{}}
+    \toprule
+    \textbf{Limitation} & \textbf{Deployment (no code change)} & \textbf{Code change} \\
+    \midrule
+    Direct use of the credentials & Linux group per account; least-privilege IAM role for Skyway; vendor budget alerts; audit logs & Commands run as a service user through \texttt{sudo}, which owns the credentials \\
+    Root on a GCP node acts as Skyway & Least-privilege IAM role for Skyway & A separate service account for the nodes \\
+    Usage history writable by users & Writable by the account group only; monthly comparison with the billing data & Owned by the service user \\
+    Concurrent updates & -- & File lock \\
+    Shared SSH key & -- & Per-user SSH keys \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+With the commands run as a service user through \texttt{sudo} rules, the credentials, the usage history and the SSH keys are owned by that user and out of reach of the users, who can only run the Skyway commands. The commands then identify the calling user from \texttt{sudo} rather than from the login of the process. This makes the budgets enforceable against users who do not cooperate, without adding a daemon or a database to the design.
+
+\subsection{Using Skyway as trusted agents}
+In the cases where cloud accounts are created through a central service, such as a department of information technology services, it is possible to use Skyway as a trusted agent. Here the cloud account holders allow Skyway to manage cloud resources on behalf the cloud accounts. This is beneficial from the cloud account holders and users perspectives because the complexity of acquiring and monitoring cloud resources is handled by Skyway. Cloud vendors support different ways to configure trusted agents either interactively from the cloud account portal, or from the command-line tools.
+
+In all cases, Skyway acts on a cloud account with an identity that the cloud account holder grants the permissions to manage compute instances, using the vendor's Identity and Access Management (IAM) mechanism. The identity and its credentials are given in the cloud account configuration file (Table \ref{tab:identities}). Granting the permissions can be done from the vendor's command line interface tool, or from the cloud account portal.
+
+\begin{table}[ht!]
+  \centering
+  \caption{Identities that Skyway uses to manage cloud resources on behalf of a cloud account, and the entries that define them in the account configuration file.}
+  \label{tab:identities}
+  \small
+  \renewcommand{\arraystretch}{1.25}
+  \begin{tabularx}{\textwidth}{@{}l L L@{}}
+    \toprule
+    \textbf{Vendor} & \textbf{Identity used by Skyway} & \textbf{Account file entries} \\
+    \midrule
+    AWS (trusted agent) & IAM role in the cloud account, assumed from the central Skyway account through AWS STS & \key{account\_id}, \key{role\_name}, \key{using\_trusted\_agent} \\
+    AWS (access keys)   & Access keys of an IAM user in the cloud account & \key{access\_key\_id}, \key{secret\_access\_key} \\
+    GCP   & Service account with IAM roles on the project (e.g.\ Compute Admin, Service Account User) & \key{project\_id}, \key{service\_account}, \key{key\_file} \\
+    Azure & Service principal (app registration) with a role on the subscription & \key{tenant\_id}, \key{client\_id}, \key{client\_secret}, \key{subscription\_id} \\
+    OCI   & User with an API signing key, whose group has policies to manage instances in the compartment & \key{tenancy}, \key{user}, \key{fingerprint}, \key{api\_key\_name} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+On AWS, Skyway can act as a trusted agent without storing any long-lived credentials of the cloud account. Skyway admins create a central Skyway AWS account, and the cloud account (e.g. one created by the university ITS in an organizational unit) provides an IAM role that trusts the central account. Skyway then uses the AWS Security Token Service (STS) to assume this role and obtain temporary credentials for the cloud account. On GCP, the service account can likewise belong to a central Skyway project, and be granted IAM roles on the project of the cloud account.
+
+\subsection{Using cloud credits from NIH STRIDES and NSF CloudBank}
+Researchers who receive cloud credits through programs such as the NIH STRIDES Initiative or NSF CloudBank are given accounts with the commercial cloud vendors (e.g. an AWS account or a GCP project), whose charges are paid from the credits. From the perspective of Skyway, these are regular cloud accounts. The account holder grants Skyway access to the account with one of the identities in Table \ref{tab:identities}, and shares the account or project ID with the Skyway admins, who create the cloud account configuration file. The account holder then distributes the credits among the group members as Skyway budgets, so that the sum of the budgets does not exceed the credits. This complements the spending limits that the credit programs set for the account as a whole: Skyway tracks spending per user, checks the balance before every node is provisioned, and reports the running cost of the nodes immediately, whereas the billing data of the cloud vendors become available only with some delay. The group members, including students who are not familiar with the cloud consoles, can then use the credits through the same Slurm-like commands as on the on-prem cluster, without accessing the cloud account directly.
+
+\subsection{Improvements from version 1.0}
+Compared to Skyway 1.0 \cite{Yuxing2021}, Skyway 2.0:
+\begin{itemize}
+    \item manages the cloud nodes directly through the SDKs of the vendors, rather than as extended Slurm partitions, and wraps the Slurm commands \texttt{salloc} and \texttt{sinteractive} for on-prem clusters, so that the same commands and budget checks apply to both;
+    \item supports cloud accounts set up through the university ITS, directly with the cloud vendors, or with cloud credits from NIH STRIDES or NSF CloudBank, with the node types and the budgets of the users defined in the account configuration file;
+    \item does not mirror the on-prem software modules to the cloud: the nodes boot from the default image of the account or from a custom image, with an optional post-boot script (e.g. to mount a cloud storage bucket with \texttt{gcsfuse}), and users move their data with \texttt{skyway\_transfer} or standard tools such as \texttt{scp} and \texttt{rsync}.
+\end{itemize}
+
+\section{Implementation}
+
+Figure~\ref{fig:architecture} shows the components of Skyway and how they relate to the users, the cloud accounts and the cloud nodes. Skyway is installed on an HPC login node by the Skyway admins, who also configure the cloud accounts and schedule the watchdog. Users request and monitor cloud nodes with the command-line tools or Skyway Dashboard, and cloud account holders manage the budgets of their group members with the admin tools. All these tools call the \texttt{skyway} Python package, which reads the configuration files, records every session in the usage history of the cloud account, and manages the nodes through the SDK of the cloud vendor, with the identity that the cloud account holder has granted to Skyway, or through Slurm for on-prem clusters. Once a node is up, users connect to it directly over SSH to work interactively, transfer data and run their job scripts.
+
+\begin{figure}[t]
+  \centering
+  \input{architecture.tex}
+  \caption{Architecture of Skyway. Users, cloud account holders and Skyway admins use the tools installed on the HPC login node, which manage the nodes of the cloud accounts, or of an on-prem Slurm cluster, through the \texttt{skyway} Python package. Users connect to their nodes directly over SSH.}
+  \label{fig:architecture}
+\end{figure}
+
+We restructure the code base of Skyway 1.0 into the Python package \texttt{skyway}. The module \texttt{cloud/core.py} defines the base class \texttt{Cloud}, from which the classes \texttt{AWS}, \texttt{AZURE}, \texttt{GCP}, \texttt{OCI} and \texttt{SLURMCluster} (for on-prem Slurm clusters) are derived, one module per resource provider, and the modules \texttt{account.py} and \texttt{utils.py} provide the account information and auxiliary functions, such as running commands on a node via SSH. The command-line tools (\texttt{skyway\_*}) and Skyway Dashboard (\texttt{skyway\_gui.py}), a web application built with Streamlit \cite{Streamlit}, are thin layers over this package.
+
+Skyway is configured with YAML files under \texttt{\$SKYWAYROOT/etc/}. The file \texttt{cloud.yaml} lists the supported vendors and, for each vendor, the node types with their instance names, hourly prices, numbers of cores, memory and GPUs. Each cloud account is defined in \texttt{\$SKYWAYROOT/etc/accounts/<account>.yaml}, which contains the vendor, the project ID and the location of the account, the users allowed to use it and their budgets, and optionally the account admins, the default image, the post-boot script and the folder of the usage history. Skyway is installed in a Python virtual environment, and can be deployed as a software module on an HPC cluster that sets \texttt{SKYWAYROOT} and prepends it to \texttt{PATH}.
+
+All the vendor classes implement the functionalities of the base class, but some features depend on what the API of the vendor provides, as summarized in Table \ref{tab:vendor_features}. At the time of writing, the production use of Skyway has been on GCP (Section \ref{sec:usecases}); the AWS, Azure and OCI classes have been tested with the developers' own accounts, and the case studies are on GCP, where the production credits of the research groups are. For on-prem Slurm clusters, nodes are allocated through Slurm, and cannot be stopped and restarted.
+
+\begin{table}[ht!]
+  \centering
+  \caption{Features that differ between the cloud vendors.}
+  \label{tab:vendor_features}
+  \small
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabularx}{\textwidth}{@{}L cccc@{}}
+    \toprule
+    \textbf{Feature} & \textbf{GCP} & \textbf{AWS} & \textbf{Azure} & \textbf{OCI} \\
+    \midrule
+    Create, stop, restart and terminate nodes & yes & yes & yes & yes \\
+    Walltime shutdown scheduled at boot (in addition to via SSH) & yes & yes & no & no \\
+    Other zones tried when the preferred zone is out of capacity & yes & yes & no & no \\
+    Stop times reported by the cloud, used to correct the usage history & yes & yes & no & no \\
+    Cloud TPUs & yes & -- & -- & -- \\
+    Production use at UChicago & yes & no & no & no \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The Skyway source code is available on GitHub at \href{https://github.com/rcc-uchicago/skyway}{https://github.com/rcc-uchicago/skyway} under the BSD 3-Clause License. This paper refers to the code at commit \texttt{a6a039c} on the \texttt{v2.1} branch. The user and developer guides, and the examples, are in the \texttt{docs/} and \texttt{examples/} folders of the repository.
+
+
+Listing \ref{lst:gcp_yaml} shows an example of the configuration file of a GCP cloud account, \texttt{etc/accounts/rcc-gcp.yaml}. The entry \texttt{cloud} selects the vendor, whose node types and hourly prices are defined in \texttt{cloud.yaml}. Under \texttt{account}, the project, the service account and its key file identify the cloud account (Table \ref{tab:identities}), and the remaining entries set the defaults for the instances: the preferred zone, the boot image, the SSH key pair, the network, and the post-boot script. The key files are placed next to the configuration file, in \texttt{etc/accounts/}, which should be readable only by the users who need it (Section \ref{sec:limitations}). The account admins and the folder of the usage history are optional, and the folder can be shared by several installations of Skyway that use the same cloud account. Under \texttt{users}, the account holder lists the users allowed to use the account with their budgets in US dollars.
+
+\begin{lstlisting}[language=yaml, float=htbp, caption={Configuration file of a GCP cloud account, \texttt{etc/accounts/rcc-gcp.yaml}. The project, service account and key names are placeholders.}, label=lst:gcp_yaml]
+cloud: gcp
+group: rcc-gcp
+
+account:
+  project_id: my-project-123456
+  service_account: 'skyway@my-project-123456.iam.gserviceaccount.com'
+  key_file: rcc-gcp               # service account key: rcc-gcp.json
+  location: us-central1-c         # preferred zone, other zones are tried if full
+  image_name: debian-12-bookworm-v20240515   # default boot image
+  key_name: rcc-gcp-ssh           # SSH key pair: rcc-gcp-ssh.pem
+  vpc_name: vpc1
+  subnet_name: subnet-us-central1
+  post_boot_script: mount_bucket.sh   # run on every new or restarted node
+  protected_nodes: []
+  admin: [pi1, admin1]            # who may change budgets, repair usage
+  usage_history_path: /project/rcc/skyway/usage
+
+users:
+  pi1:   { budget: 1000 }
+  user1: { budget: 500 }
+  user2: { budget: 300 }
+\end{lstlisting}
+
+\section{Applications}
+\label{sec:apps}
+\subsection{Running interactive and batch jobs}
+
+The Skyway command line interface (CLI) tool provides the Slurm-like commands to interact with the cloud resources at the terminal of the HPC login nodes.  Figure \ref{fig:cli} shows a snapshot of the Skyway CLI tool when the user logs in to the on-prem HPC login node, loads the \texttt{skyway/2.1.0} module, lists the available VM types in the cloud account \texttt{rcc-aws}, and submits an interactive job with the VM type \texttt{c1} for a wall time of 2 hours.
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=0.8\textwidth, trim=0cm 0cm 0cm 0cm, clip=true]{skyway-cli.png}
+  \caption{Screenshot of the Skyway CLI tool (top) and the terminal on the cloud instance in an interactive session (bottom).}
+  \label{fig:cli}
+\end{figure}
+
+It is important to note that Skyway reports the estimated cost of the cloud job and remaining balance of the user, before attempting to provision the VM. Once the VM is up and running, the user will have direct access to the cloud node terminal (Figure \ref{fig:cli}, bottom panel) and the information to connect to the node via SSH connections. This information is also useful for transferring data between the on-prem login node and the VMs.
+
+The commands follow the Slurm commands. \texttt{skyway\_nodetypes} lists the node types of an account with their prices, \texttt{skyway\_alloc}, \texttt{skyway\_interactive} and \texttt{skyway\_batch} request nodes, and \texttt{skyway\_list}, \texttt{skyway\_connect}, \texttt{skyway\_transfer}, \texttt{skyway\_stop}, \texttt{skyway\_restart} and \texttt{skyway\_cancel} manage them. \texttt{skyway\_usage} shows the usage and balance of the users, and the admin tools \texttt{skyway\_budget}, \texttt{skyway\_history} and \texttt{skyway\_watchdog} are described in Section \ref{sec:accounting}. All the commands take the cloud account with \texttt{-A}, and list their options with \texttt{-{}-help}.
+
+To submit batch jobs to the cloud, users need only minor changes to the existing job scripts for the on-prem HPC. Listing \ref{lst:batch} shows an example of batch job scripts that can be submitted with the command \texttt{skyway\_batch}. The SBATCH directives of the original Slurm job script are kept: the account (\texttt{-A}), the job name (\texttt{-J}), the walltime (\texttt{-{}-time}) and the node type (\texttt{-{}-constraint}) are read from them. The lines that start with \texttt{skyway\_}, such as \texttt{skyway\_transfer}, are run on the login node once the cloud node is up, with the account and job name of the script, for instance to copy the input data to the home folder on the node. The rest of the script is then run on the cloud node. Each batch job runs on a single node: multi-node jobs (e.g. MPI across nodes), job arrays and job dependencies are not supported, and there is no queue, since a node is either provisioned right away or the request fails.
+
+\begin{lstlisting}[language=jobscript, caption={Example batch job script for AWS, submitted with \texttt{skyway\_batch}.}, label=lst:batch]
+#!/bin/sh
+#SBATCH -A rcc-aws
+#SBATCH -J my-run
+#SBATCH --time=02:00:00
+#SBATCH --constraint=g5
+
+skyway_transfer /project/rcc/data/input.tar.gz
+source activate pytorch
+python my_script.py --input=input.tar.gz --output=output.tar.gz
+
+\end{lstlisting}
+
+By default, \texttt{skyway\_batch} starts the job script on the cloud node in the background and returns right away, so that the user can log out of the login node while the job runs; the option \texttt{-{}-wait} keeps the command in the foreground until the job finishes. When the job script finishes, the node is stopped right away, so that the unused part of the walltime is not charged, and the data on the node is preserved until the user terminates it. GPU node types are often out of capacity: Skyway tries the other zones of the region when the preferred zone has no capacity (GCP and AWS), and with \texttt{-{}-retry}, \texttt{skyway\_batch} keeps retrying at a given interval until a node becomes available. With \texttt{-i}, the node is booted from a custom image instead of the default image of the account.
+
+\subsection{Submitting and monitoring cloud jobs}
+
+Skyway Dashboard, launched with \texttt{skyway\_dashboard}, offers the same functions in a web browser (Figure \ref{fig:dashboard}). Users choose the vendor, the cloud account, the node type, the walltime, the interaction with the node (command line or graphical interface), and optionally a script to run on the node, such as the body of a Slurm job script. Before they submit, the Dashboard shows the estimated cost of the request and their remaining balance, and the running nodes are listed with their elapsed times and running costs, from where users can connect to them or terminate them.
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=0.8\textwidth, trim=0cm 0cm 0cm 0cm, clip=true]{skyway-dashboard.png}
+  \caption{A screenshot of the graphical user interface of Skyway Dashboard.}
+  \label{fig:dashboard}
+\end{figure}
+
+\subsection{Managing budgets and monitoring usage}
+Listing \ref{lst:budget_usage} shows how a cloud account holder, who is also an admin of the account, manages the budgets of the group members with \texttt{skyway\_budget}, and how users monitor their usage with \texttt{skyway\_usage}. Without options, \texttt{skyway\_budget} shows the budgets of the users. With \texttt{-{}-add} or \texttt{-{}-set}, an admin raises or sets the budget of a user after a confirmation, optionally with a note, and \texttt{-{}-history} shows the log of the adjustments. The command \texttt{skyway\_usage} shows, for every user or for the user given with \texttt{-u}, the budget (\texttt{Allocation}), the cost of the completed sessions (\texttt{Usage}), the cost of the instances that are still running (\texttt{Running}), and the remaining balance. With \texttt{-{}-byjob}, it also lists the sessions of each user with their instance types, start and end times, and costs. In the example, \texttt{user1} has \$81.40 left, so a request whose projected cost exceeds this amount is declined.
+
+\begin{lstlisting}[style=terminal, float=htbp, basicstyle=\ttfamily\footnotesize, columns=fixed, caption={Managing the budgets of a cloud account with \texttt{skyway\_budget}, and monitoring the usage with \texttt{skyway\_usage}. The user names and amounts are illustrative.}, label=lst:budget_usage]
+$ skyway_budget -A rcc-gcp
+
+Account: rcc-gcp
+
+User    Budget
+------  --------
+pi1     $1000.00
+user1   $400.00
+user2   $300.00
+
+$ skyway_budget -A rcc-gcp -u user1 --add 100 --note "second phase"
+Account : rcc-gcp
+User    : user1
+Old budget: $400.00
+New budget: $500.00
+Confirm? (y/n) y
+Budget updated: $400.00 -> $500.00
+
+$ skyway_budget -A rcc-gcp -u user1 --history
+Timestamp            Account    User      OldBudget    NewBudget  AdjustedBy    Note
+-------------------  ---------  ------  -----------  -----------  ------------  ------------
+2026-09-02T10:14:05  rcc-gcp    user1           400          500  pi1           second phase
+
+$ skyway_usage -A rcc-gcp -u user1
+User      Allocation  Usage      Running    Balance
+------  ------------  ---------  ---------  ---------
+user1            500  $412.3650  $6.2400    $81.3950
+\end{lstlisting}
+
+The usage and balance shown by \texttt{skyway\_usage} are computed from the usage history of the account and the running cost of the instances, as described in Section \ref{sec:accounting}. They are therefore available immediately, and they do not depend on the billing data of the cloud vendor.
+
+\section{Use cases}
+\label{sec:usecases}
+
+Skyway 2.0 has been in production and installed on the UChicago Midway3 cluster as a standard software module. A dedicated website for our Skyway deployment and user guide is located at \href{https://cloud-skyway.rcc.uchicago.edu/}{https://cloud-skyway.rcc.uchicago.edu/}. As the time of writing, the software module has been used by 11 researchers in 6 research groups to use the Google Cloud Platform (GCP) resources. The expenditure is more than \$150,000 credits during 10/2025-10/2026. The usage is distributed among many-core and large-memory CPU-only instances and multiple-GPU instances including NVIDIA L4, A100 and H100 GPUs. The ability to access to the cloud resources promptly is highly valuable for users to perform their research, which would be pending for on-premises hardware availability for months otherwise.
+
+Examples of the workflows used by the researchers are given below.
+
+\subsection{Running traditional HPC applications}
+Users submit batch jobs (via \textit{skyway\_batch}) to run ORCA \cite{ORCA2022}, GROMACS \cite{GROMACS2015} and WEST \cite{WEST2015,WEST2026}, quantum chemistry, molecular dynamics and electronic-structure codes, parallelized with MPI and GPU acceleration within a node. The input and output data is stored in the persistent storage. In this use case, the users run many independent jobs, each on a separate instance. The advantage over using the on-prem HPC cluster is that there is no queueing time needed for the jobs and that the instance is exclusive to each job.
+
+\subsection{Training ML models}
+Users install the necessary software packages into a Python environment and upload their codes and input data from on-prem HPC storage to the provided persistent storage (via \textit{skyway\_transfer}). They then submit interactive jobs to test and debug their codes on the suitable GPU instances to train neural networks, in this particular case, for building quantum circuits. Cloud resources including NVIDIA L4, A100 and H100 GPUs, which are not available on the on-prem HPC clusters, have been used extensively for this type of workflow.
+
+\subsection{Pulling and using container images}
+For reproducibility, it is highly recommended that applications are built in container images, which are then deployed on cloud instances. In this use case, users transfer container images built on the HPC cluster and pull the images from container registries on the Internet to the instances. Skyway admins provide the custom images with Apptainer and Docker installed, which the users can request via \textit{skyway\_interactive} and \textit{skyway\_batch}.  Furthermore, the ability to directly access the Internet from the cloud nodes provides users with more options to share codes and data, which are not always allowed from on-prem HPC compute nodes.
+
+\subsection{Using GCP Agent Platform through batch jobs}
+\label{sec:genai}
+Users combine their simulations and data analysis with generative AI models, such as the Gemini models available through the GCP Agent Platform (formerly Vertex AI). This use case illustrates how Skyway helps users access to services that are not readily available with on-prem HPC clusters.
+
+A Skyway node on GCP runs under the service account of the cloud account, with the \texttt{cloud-platform} access scope. Code running on the node can therefore call the Vertex AI API with the credentials of the node itself, provided that the service account has a role to use Vertex AI (e.g. Vertex AI User): users do not need to create, store or copy any API key. Since the node runs with the identity of Skyway, the roles of that identity should be kept to the minimum (Section \ref{sec:limitations}).
+
+Listing \ref{lst:genai_job} shows a batch job script that runs the Python code in Listing \ref{lst:genai_check} on a GCP node. The node is booted from a custom image, \texttt{ai-research2}, in which the Vertex AI SDKs are installed in the Python environment \texttt{ai-env}. The job is submitted with
+\begin{lstlisting}[style=prompt]
+$ skyway_batch --wait -i ai-research2 genai_job.sh
+\end{lstlisting}
+The \texttt{skyway\_transfer} line copies the Python code from the login node to the home folder on the node once the node is up, then the rest of the script activates the environment and runs the code. The code prints the versions of the installed SDKs, sends a prompt to the Gemini 2.5 Flash model, and prints the reply and the number of tokens used. With \texttt{-{}-wait}, the output is shown on the login node, and the node is stopped as soon as the job finishes.
+
+\begin{lstlisting}[language=jobscript, caption={Batch job script \texttt{genai\_job.sh} that runs Listing \ref{lst:genai_check} on a GCP node.}, label=lst:genai_job]
+#!/bin/sh
+#SBATCH --job-name=vertex-image-check2
+#SBATCH --account=rcc-gcp
+#SBATCH --nodes=1
+#SBATCH --time=00:20:00
+#SBATCH --constraint=a2ug8
+
+skyway_transfer genai_check.py
+source ai-env/bin/activate
+python3 ~/genai_check.py
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python, float=htbp, caption={Python code \texttt{genai\_check.py} that calls a Gemini model through Vertex AI with the credentials of the node.}, label=lst:genai_check]
+import importlib.metadata as md
+for pkg in ['google-genai', 'google-auth',
+            'google-cloud-aiplatform', 'google-cloud-storage']:
+    try:
+        print(f'{pkg:24s}: {md.version(pkg)}')
+    except md.PackageNotFoundError:
+        print(f'{pkg:24s}: not installed')
+
+from google import genai
+from google.genai import types
+client = genai.Client(vertexai=True, project="your-project-id",
+                      location="us-central1")
+r = client.models.generate_content(model="gemini-2.5-flash",
+        contents="Reply with exactly: hello from skyway",
+        config=types.GenerateContentConfig(max_output_tokens=200))
+print('gemini reply :', r.text)
+print('usage        :', r.usage_metadata.total_token_count, 'tokens')
+\end{lstlisting}
+
+It is important to note that the usage history of Skyway accounts for the compute time of the node only. The Vertex AI requests are billed by GCP to the project of the cloud account per token, and are not deducted from the budget of the user in Skyway.
+
+%\subsection{Running Jupyter sessions through Open OnDemand}
+%This example shows how to create a Jupyter session on an AWS EC2 instance, requested through the Skyway interactive app on our Open OnDemand portal. In this case, we develop the app.
+
+\section{Open problems and invitation to contribute}
+\label{sec:open}
+Skyway 2.0 shows that per-user budgets on a shared cloud account, with Slurm-like commands on the login node, work in production in the most trusted and simplest setting: the users of a cloud account cooperate, the usage history is a file, and the code runs as the user, with no service to operate. Going beyond this setting requires expertise that a single research computing center does not have, and we invite the community to contribute. We list the open problems below, with where Skyway stands today and what is missing; each will be tracked as an issue in the repository.
+
+\paragraph{Security and isolation}
+The budgets hold only for users who cooperate (Section \ref{sec:limitations}). The next steps are known: running the Skyway commands as a service user through \texttt{sudo}, so that the users cannot read the credentials or change the usage history; per-user SSH keys; and a separate identity for the nodes, with only the roles needed on the nodes. Their design needs review by security practitioners, in particular the identification of the calling user under \texttt{sudo}, the handling of the credentials of the trusted agent, and the detection of the use of the credentials outside of Skyway from the audit logs of the vendors.
+
+\paragraph{Accounting}
+The usage history is a pickled \texttt{DataFrame} without a lock, and the prices are fixed in \texttt{cloud.yaml}. Open questions are which storage keeps the design free of a service while supporting concurrent updates (a locked file, SQLite on a shared file system, or a database server); how to import the prices, discounts and credits of the vendors; and how to reconcile the usage history with the billing exports of the vendors automatically, so that the costs outside the compute time, such as storage and data transfer, are attributed to the users as well.
+
+\paragraph{Allocations and reporting}
+The budgets of Skyway are set in its own configuration files. Research computing centers already manage allocations with tools such as ColdFront, and report usage with Open XDMoD. Taking the budgets from the allocations of ColdFront, and reporting the cloud usage to XDMoD alongside the on-prem usage, would let centers manage cloud and on-prem resources in one place.
+
+\paragraph{Scheduler integration}
+A batch job runs on a single node, without a queue (Section \ref{sec:apps}). Multi-node jobs, job arrays, and requests that wait for capacity instead of failing need either a scheduler on the cloud side or a closer integration with Slurm, as in Skyway 1.0, while keeping the budget checks. Spot (preemptible) instances, combined with checkpointing, would lower the cost of fault-tolerant workloads.
+
+\paragraph{Interfaces}
+An interactive app for Open OnDemand that starts a Jupyter or Visual Studio Code server on a cloud node would let users reach cloud nodes from the same portal as the on-prem cluster. Choosing a node type is also hard for new users: a recommender that suggests node types from the workload, the prices and the available capacity, possibly with the help of a language model, would need a benchmark of workloads to be evaluated.
+
+\paragraph{Backends}
+New resource providers, such as IBM Cloud, OpenStack, Jetstream2 and Lambda, are added by deriving a class from \texttt{Cloud}. The features of Table \ref{tab:vendor_features} that are missing on Azure and OCI, and testing with production workloads on AWS, Azure and OCI, need sites with accounts on these vendors.
+
+\section{Conclusion}
+\label{sec:conclusion}
+Skyway 2.0 lets researchers use commercial cloud resources from their HPC login node with Slurm-like commands, and lets cloud account holders allocate the budget of an account, whether paid directly, by the university, or by credits from NIH STRIDES and NSF CloudBank, to the members of their group. It provides a single Python API over AWS, Azure, GCP, OCI and Slurm, with command-line tools and a web dashboard on top. In production on the Midway3 cluster for a year, it has given six research groups access to hardware that is not available on-prem, such as the latest GPUs, and to cloud services such as generative AI models, without queueing time. We have stated the trust model under which it works, and the open problems that remain; we hope that this paper will serve as a starting point for a community effort on them.
+
+\section{Acknowledgments}
+We thank Yuxing Peng, Varun Sharma, Himanshi Yadav, Virender Kumar and Ross Hyman for many helpful discussions. We appreciate the technical support by the Amazon Web Services (AWS), Google Cloud Platform (GCP) and Oracle Cloud Infrastructure (OCI).
+
+\bibliographystyle{elsarticle-num}
+\renewcommand{\bibfont}{\small}
+\setlength{\bibsep}{2pt plus 1pt}
+\biboptions{numbers,sort&compress}
+\bibliography{references}
+
+\end{document}
+
+

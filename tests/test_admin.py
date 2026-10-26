@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for the admin list of a cloud account (Cloud.get_admins/is_admin).
 The account object is a bare Cloud with only the parsed 'account' section,

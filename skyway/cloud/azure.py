@@ -143,6 +143,9 @@ class AZURE(Cloud):
 
     def create_nodes(self, node_type: str, node_names = [], interactive = False, need_confirmation = True, walltime = None, image_id = "", location = ""):
 
+        if not self.check_active():
+            return
+
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -482,6 +485,9 @@ class AZURE(Cloud):
             print(f"  VM {vm_name} stopped.")
 
     def restart_nodes(self, IDs=[], node_names=[], need_confirmation=True, walltime=None):
+        if not self.check_active():
+            return
+
         compute_client = ComputeManagementClient(self.credentials, self.account['subscription_id'])
         resource_group_name = self.account['resource_group']
 

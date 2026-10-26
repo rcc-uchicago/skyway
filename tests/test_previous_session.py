@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for recording the last session of a stopped instance before it is
 restarted or destroyed (Cloud.close_previous_session and its AWS/GCP callers).

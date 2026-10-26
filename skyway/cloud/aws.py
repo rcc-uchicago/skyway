@@ -80,8 +80,9 @@ class AWS(Cloud):
                                        aws_secret_access_key = self.account['secret_access_key'],
                                        region_name = self.account['region'])
         else:
-            # This is how the testing skyway (midway3 VM) for rcc-aws (account id 391009850283, PI Test): uses the IAM rcc-skyway as a trusted agent from the RCC-Skyway account (345587500613)
-            # the ITS created a cloud account for the PI in the RCC Organizational Unit (OU) which specifies the IAM role rcc-skyway to manage this PI account.
+            # Trusted agent: the master keys of the central Skyway AWS account (cloud.yaml) assume the IAM role
+            # role_name in the cloud account (e.g. a PI account created by ITS in the RCC Organizational Unit),
+            # which gives temporary credentials to manage the cloud account.
             self.client = boto3.client('sts',
                 aws_access_key_id = self.vendor['master_access_key_id'],
                 aws_secret_access_key = self.vendor['master_secret_access_key'])
@@ -173,6 +174,9 @@ class AWS(Cloud):
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
         self.capacity_exhausted = False
+        if not self.check_active():
+            return
+
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -633,6 +637,9 @@ class AWS(Cloud):
         restart all the nodes (instances) given the list of node names
         node_names = list of node names as strings
         '''
+        if not self.check_active():
+            return
+
         if isinstance(node_names, str): node_names = [node_names]
         if isinstance(IDs, str): IDs = [IDs]
 

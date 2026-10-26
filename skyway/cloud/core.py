@@ -130,6 +130,34 @@ class Cloud():
             user_name = pwd.getpwuid(os.getuid()).pw_name
         return user_name in admins
 
+    def is_active(self):
+        """
+        Whether the account may launch new instances, from 'active' in the
+        account YAML. An account without an 'active' entry is active, so
+        existing account files keep working.
+
+        YAML parses true/false/yes/no as booleans; a quoted string such as
+        "no" or "false" is accepted as well.
+        """
+        raw = (getattr(self, 'account', None) or {}).get('active', True)
+        if raw is None:
+            return True
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ('false', 'no', 'off', '0', '')
+        return bool(raw)
+
+    def check_active(self):
+        """
+        Return True if the account is active, otherwise print why the request
+        is refused and return False. Called before creating or restarting
+        instances.
+        """
+        if self.is_active():
+            return True
+        print(f"Account {self.account_name} is not active: new instances cannot be "
+              f"created or restarted. Please contact the account administrator.")
+        return False
+
     def check_valid_user(self, user_name, verbose=False):
         '''
         check if a user name is in the cloud account
