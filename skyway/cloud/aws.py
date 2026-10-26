@@ -17,7 +17,7 @@ import subprocess
 from tabulate import tabulate
 import traceback
 
-from .core import Cloud, parse_walltime, walltime_boot_script, is_capacity_error
+from .core import Cloud, UsageLedger, parse_walltime, walltime_boot_script, is_capacity_error
 from .. import utils
 
 from colorama import Fore
@@ -182,10 +182,7 @@ class AWS(Cloud):
 
         user_name = os.environ['USER']
         user_budget = self.get_budget(user_name=user_name, verbose=False)
-        usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-        running_cost = self.get_running_cost(verbose=False)
-        usage = usage + running_cost
-        remaining_balance = user_budget - usage
+        _, usage, remaining_balance = self.get_available_balance(user_name)
         unit_price = self.vendor['node-types'][node_type]['price']
 
         if walltime is None or walltime == "":
@@ -213,165 +210,177 @@ class AWS(Cloud):
         count = len(node_names)      
         node_name = node_names[0]
 
-        print(Fore.BLUE + f"Allocating {count} instance ...", end="\n")
+        # hold the ledger from the budget check until this session is
+        # recorded, so concurrent launches cannot all pass the check against
+        # the same balance (see UsageLedger)
+        ledger = UsageLedger(self.usage_history).acquire()
+        try:
+            _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+            if remaining_balance <= 0 or remaining_balance < projected_cost * count:
+                print(f"Available: ${remaining_balance:.3f}")
+                print(f"The current budget is not sufficient for {count} x {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost * count:.3f}).")
+                return
+
+            print(Fore.BLUE + f"Allocating {count} instance ...", end="\n")
         
-        # ImageID and KeyName provided by the account then user can connect to the running node
-        #   if ImageID is from the vendor, KeyName from the account, ssh connections is denied
-        vm_image = self.account['ami_id']
-        if image_id != "":
-            vm_image = image_id
+            # ImageID and KeyName provided by the account then user can connect to the running node
+            #   if ImageID is from the vendor, KeyName from the account, ssh connections is denied
+            vm_image = self.account['ami_id']
+            if image_id != "":
+                vm_image = image_id
 
-        create_kwargs = dict(
-            ImageId          = vm_image,                  # self.vendor['ami_id']
-            KeyName          = self.account['key_name'],  # self.vendor['key_name']
-            SecurityGroupIds = self.account['security_group'],
-            InstanceType     = self.vendor['node-types'][node_type]['name'],
-            MaxCount         = count,
-            MinCount         = count,
-            # cloud-init runs user data once per instance, so the walltime
-            # holds even if this command is interrupted before the SSH step
-            UserData         = walltime_boot_script(walltime_in_minutes),
-            TagSpecifications=[
-                {
-                    'ResourceType' : 'instance',
-                    'Tags' : [
-                         {
-                            'Key' : 'Name',
-                            'Value' : node_name
-                         },
-                         {
-                            'Key' : 'User',
-                            'Value' : user_name
-                         }
-                    ]
-                },
+            create_kwargs = dict(
+                ImageId          = vm_image,                  # self.vendor['ami_id']
+                KeyName          = self.account['key_name'],  # self.vendor['key_name']
+                SecurityGroupIds = self.account['security_group'],
+                InstanceType     = self.vendor['node-types'][node_type]['name'],
+                MaxCount         = count,
+                MinCount         = count,
+                # cloud-init runs user data once per instance, so the walltime
+                # holds even if this command is interrupted before the SSH step
+                UserData         = walltime_boot_script(walltime_in_minutes),
+                TagSpecifications=[
+                    {
+                        'ResourceType' : 'instance',
+                        'Tags' : [
+                             {
+                                'Key' : 'Name',
+                                'Value' : node_name
+                             },
+                             {
+                                'Key' : 'User',
+                                'Value' : user_name
+                             }
+                        ]
+                    },
 
-            ])
-        preferred_zone = location if location else None
-        zones_to_try = [preferred_zone] if preferred_zone else [None]
-        instance_type_name = self.vendor['node-types'][node_type]['name']
+                ])
+            preferred_zone = location if location else None
+            zones_to_try = [preferred_zone] if preferred_zone else [None]
+            instance_type_name = self.vendor['node-types'][node_type]['name']
 
-        instances = None
-        capacity_hit = False  # some zone was out of stock
-        for zone_idx, zone in enumerate(zones_to_try):
-            attempt_kwargs = dict(**create_kwargs)
-            if zone:
-                attempt_kwargs['Placement'] = {'AvailabilityZone': zone}
-            try:
-                instances = self.ec2.create_instances(**attempt_kwargs)
-                for instance in instances:
-                    instance.wait_until_running()
-                if zone and zone != preferred_zone:
-                    print(f"  (using fallback zone: {zone})")
-                break
-            except botocore.exceptions.ClientError as e:
-                code = e.response['Error']['Code']
-                if code in ('InsufficientInstanceCapacity', 'Unsupported'):
-                    capacity_hit = capacity_hit or is_capacity_error(e)
-                    #print(f'- Zone {zone or "auto"}: {instance_type_name} is not available.')
-                    if len(zones_to_try) == 1:
-                        all_azs = [az['ZoneName'] for az in
-                                   self.ec2.meta.client.describe_availability_zones(
-                                       Filters=[{'Name': 'state', 'Values': ['available']}]
-                                   )['AvailabilityZones']]
-                        fallbacks = [z for z in all_azs if z != zone]
-                        zones_to_try.extend(fallbacks)
-                        #print(f"  Retry in other zones:")
-                else:
-                    raise
-
-        if instances is None:
-            print(f"Failed to create {node_name} in any available zone.")
-            self.capacity_exhausted = capacity_hit
-            return {}
-
-        nodes = {}
-        # .pem file is the private key of the local machine that has a correponding public key listed
-        # as in ~/.ssh/authorized_keys on the node
-        path = os.environ['SKYWAYROOT'] + '/etc/accounts/'
-        username = self.vendor['username']
-        region = self.account['region']
-
-        for inode, instance in enumerate(instances):
-            instance.load()
-
-            # record node_type, launch time
-            instance_type = str(instance.instance_type)
-            launch_time = instance.launch_time.strftime("%Y-%m-%dT%H:%M:%S.%f%z")
-            nodes[node_names[inode]] = [instance_type, launch_time, str(instance.public_ip_address)]
-
-            # perform post boot tasks on each node
-            #   + mounting storage (/home, /software) from io-server 172.31.47.245 (private IP of the rcc-io node) (rcc-aws, not using a trusted agent)
-            #   + executing some custom scripts
-            #   + shut down the instance after the walltime
-            io_server = "172.31.47.245"
-            ip = instance.public_ip_address
-            ip_converted = ip.replace('.','-')
-
-            print(f"\n\u2713 Created instance: {node_names[inode]}")
-
-            # record the running time and cost at launch time and expected walltime
-            # then if destroy_nodes() is invoked then updated the end time and cost
-            
-            running_time = timedelta(hours=walltime_hours)
-            instance_unit_cost = self.get_unit_price_instance(instance)
-            projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-            usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-            end_time = instance.launch_time + running_time
-
-            # store the record into the database
-            data = [user_name, instance.instance_id, instance.instance_type,
-                    instance.launch_time, end_time, projected_running_cost, remaining_balance]
-
-            if os.path.isfile(self.usage_history):
-                df = pd.read_pickle(self.usage_history)
-            else:
-                df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
-
-            df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-            df.to_pickle(self.usage_history)
-            
-            print("\u2713 Preparing the instance...")
-            time.sleep(30)
-            try:
-                utils.ssh_until_success(
-                    f"ec2-{ip_converted}.{region}.compute.amazonaws.com",
-                    username,
-                    self.my_ssh_private_key,
-                    f"sudo shutdown -P +{walltime_in_minutes}",
-                )
-            except RuntimeError as e:
-                print(f"SSH setup failed for {node_names[inode]}: {str(e)}. Terminating instance to avoid unbounded charges.")
+            instances = None
+            capacity_hit = False  # some zone was out of stock
+            for zone_idx, zone in enumerate(zones_to_try):
+                attempt_kwargs = dict(**create_kwargs)
+                if zone:
+                    attempt_kwargs['Placement'] = {'AvailabilityZone': zone}
                 try:
-                    instance.terminate()
-                except Exception:
-                    pass
-                nodes.pop(node_names[inode], None)
-                traceback.print_exc()
-                continue
+                    instances = self.ec2.create_instances(**attempt_kwargs)
+                    for instance in instances:
+                        instance.wait_until_running()
+                    if zone and zone != preferred_zone:
+                        print(f"  (using fallback zone: {zone})")
+                    break
+                except botocore.exceptions.ClientError as e:
+                    code = e.response['Error']['Code']
+                    if code in ('InsufficientInstanceCapacity', 'Unsupported'):
+                        capacity_hit = capacity_hit or is_capacity_error(e)
+                        #print(f'- Zone {zone or "auto"}: {instance_type_name} is not available.')
+                        if len(zones_to_try) == 1:
+                            all_azs = [az['ZoneName'] for az in
+                                       self.ec2.meta.client.describe_availability_zones(
+                                           Filters=[{'Name': 'state', 'Values': ['available']}]
+                                       )['AvailabilityZones']]
+                            fallbacks = [z for z in all_azs if z != zone]
+                            zones_to_try.extend(fallbacks)
+                            #print(f"  Retry in other zones:")
+                    else:
+                        raise
 
-            print("\u2713 To connect to the instance, run:")
-            print(f"ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com or ")
-            print(f"  skyway_connect --account={self.account_name} -J {node_names[inode]}")
-            print(f"Instance public IP: {ip}")
+            if instances is None:
+                print(f"Failed to create {node_name} in any available zone.")
+                self.capacity_exhausted = capacity_hit
+                return {}
 
-            # execute the post boot script on the VM
-            # need to install nfs-utils on the VM (or having an image that has nfs-utils installed) to mount available storage
-            #    cmd = f"ssh -i {pem_file_full_path} {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com -t 'sudo mount -t nfs 172.31.47.245:/skyway /home' "
-            #    cmd += f"-t ' sudo mkdir -p /software; sudo mount -t nfs {io_server}:/skyway /home; sudo mount -t nfs {io_server}:/software /software' "
-            if self.post_boot_script != "":
-                script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
-                script_cmd = utils.script2cmd(script_file)
-                utils.run_post_boot_script(f"ec2-{ip_converted}.{region}.compute.amazonaws.com",
-                                           username, self.my_ssh_private_key, script_cmd)
+            nodes = {}
+            # .pem file is the private key of the local machine that has a correponding public key listed
+            # as in ~/.ssh/authorized_keys on the node
+            path = os.environ['SKYWAYROOT'] + '/etc/accounts/'
+            username = self.vendor['username']
+            region = self.account['region']
 
-            #  mount the storage attached to the io_node (optional)
-            cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com "
-            cmd += f" 'sudo mkdir -p /cloud/rcc-aws; sudo mount -t nfs {io_server}:/cloud/rcc-aws /cloud/rcc-aws' "
-            p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+            for inode, instance in enumerate(instances):
+                instance.load()
+
+                # record node_type, launch time
+                instance_type = str(instance.instance_type)
+                launch_time = instance.launch_time.strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+                nodes[node_names[inode]] = [instance_type, launch_time, str(instance.public_ip_address)]
+
+                # perform post boot tasks on each node
+                #   + mounting storage (/home, /software) from io-server 172.31.47.245 (private IP of the rcc-io node) (rcc-aws, not using a trusted agent)
+                #   + executing some custom scripts
+                #   + shut down the instance after the walltime
+                io_server = "172.31.47.245"
+                ip = instance.public_ip_address
+                ip_converted = ip.replace('.','-')
+
+                print(f"\n\u2713 Created instance: {node_names[inode]}")
+
+                # record the running time and cost at launch time and expected walltime
+                # then if destroy_nodes() is invoked then updated the end time and cost
+            
+                running_time = timedelta(hours=walltime_hours)
+                instance_unit_cost = self.get_unit_price_instance(instance)
+                projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
+                # read through the ledger: reading the PKL by path would drop the lock
+                df = ledger.read()
+                remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
+                end_time = instance.launch_time + running_time
+
+                # store the record into the database
+                data = [user_name, instance.instance_id, instance.instance_type,
+                        instance.launch_time, end_time, projected_running_cost, remaining_balance]
+
+                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                ledger.write(df)
+                if inode == len(instances) - 1:
+                    ledger.release()
+            
+                print("\u2713 Preparing the instance...")
+                time.sleep(30)
+                try:
+                    utils.ssh_until_success(
+                        f"ec2-{ip_converted}.{region}.compute.amazonaws.com",
+                        username,
+                        self.my_ssh_private_key,
+                        f"sudo shutdown -P +{walltime_in_minutes}",
+                    )
+                except RuntimeError as e:
+                    print(f"SSH setup failed for {node_names[inode]}: {str(e)}. Terminating instance to avoid unbounded charges.")
+                    try:
+                        instance.terminate()
+                    except Exception:
+                        pass
+                    nodes.pop(node_names[inode], None)
+                    traceback.print_exc()
+                    continue
+
+                print("\u2713 To connect to the instance, run:")
+                print(f"ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com or ")
+                print(f"  skyway_connect --account={self.account_name} -J {node_names[inode]}")
+                print(f"Instance public IP: {ip}")
+
+                # execute the post boot script on the VM
+                # need to install nfs-utils on the VM (or having an image that has nfs-utils installed) to mount available storage
+                #    cmd = f"ssh -i {pem_file_full_path} {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com -t 'sudo mount -t nfs 172.31.47.245:/skyway /home' "
+                #    cmd += f"-t ' sudo mkdir -p /software; sudo mount -t nfs {io_server}:/skyway /home; sudo mount -t nfs {io_server}:/software /software' "
+                if self.post_boot_script != "":
+                    script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
+                    script_cmd = utils.script2cmd(script_file)
+                    utils.run_post_boot_script(f"ec2-{ip_converted}.{region}.compute.amazonaws.com",
+                                               username, self.my_ssh_private_key, script_cmd)
+
+                #  mount the storage attached to the io_node (optional)
+                cmd = f"ssh -t -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {username}@ec2-{ip_converted}.{region}.compute.amazonaws.com "
+                cmd += f" 'sudo mkdir -p /cloud/rcc-aws; sudo mount -t nfs {io_server}:/cloud/rcc-aws /cloud/rcc-aws' "
+                p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
 
 
-        return nodes
+            return nodes
+        finally:
+            ledger.release()
 
     def connect_node(self, instance_ID, separate_terminal=True):
         """
@@ -682,10 +691,7 @@ class AWS(Cloud):
                                             instance_name)
 
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-                running_cost = self.get_running_cost(verbose=False)
-                usage = usage + running_cost
-                remaining_balance = user_budget - usage
+                _, usage, remaining_balance = self.get_available_balance(user_name)
                 node_type = instance.instance_type
                 unit_price = self.get_unit_price_instance(instance)
                 projected_cost = unit_price * walltime_hours
@@ -705,30 +711,40 @@ class AWS(Cloud):
                     if response == 'n':
                         return
 
-                print(Fore.BLUE + f"Allocating an instance ...", end=" ")
+                # hold the ledger from the budget check until this session is
+                # recorded, so concurrent restarts cannot all pass the check against
+                # the same balance (see UsageLedger)
+                ledger = UsageLedger(self.usage_history).acquire()
+                try:
+                    _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+                    if remaining_balance <= 0 or remaining_balance < projected_cost:
+                        print(f"Available: ${remaining_balance:.3f}")
+                        print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                        return
 
-                instance.start()
-                instance.wait_until_running()
+                    print(Fore.BLUE + f"Allocating an instance ...", end=" ")
 
-                node_name = self.get_instance_name(instance)
+                    instance.start()
+                    instance.wait_until_running()
 
-                # record the new session before the SSH step, so the session is
-                # accounted for even if scheduling the shutdown fails
-                current_time = datetime.now(timezone.utc)
-                session_end = current_time + timedelta(hours=walltime_hours)
-                data = [instance_user_name, instance.instance_id, instance.instance_type,
-                        current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
-                        session_end.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
-                        projected_cost, remaining_balance]
+                    node_name = self.get_instance_name(instance)
 
-                if os.path.isfile(self.usage_history):
-                    df = pd.read_pickle(self.usage_history)
-                else:
-                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+                    # record the new session before the SSH step, so the session is
+                    # accounted for even if scheduling the shutdown fails
+                    current_time = datetime.now(timezone.utc)
+                    df = ledger.read()
+                    remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
+                    session_end = current_time + timedelta(hours=walltime_hours)
+                    data = [instance_user_name, instance.instance_id, instance.instance_type,
+                            current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                            session_end.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                            projected_cost, remaining_balance]
 
-                # prepend so this session is the first match for this instance ID
-                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-                df.to_pickle(self.usage_history)
+                    # prepend so this session is the first match for this instance ID
+                    df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                    ledger.write(df)
+                finally:
+                    ledger.release()
 
                 time.sleep(30)
 
@@ -1083,10 +1099,17 @@ class AWS(Cloud):
             return self.vendor['node-types'][node_type]['price']
         return -1.0
 
-    def get_running_cost(self, verbose=True, user_name=None):
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
+        '''
+        Live cost of the user's running instances that the usage history does
+        not already hold (see unrecorded_running_cost). Pass df when the PKL
+        is locked by a UsageLedger, so it is not read again by path.
+        '''
         instances = self.get_instances()
         if user_name is None:
             user_name = os.environ['USER']
+        if df is None:
+            df = UsageLedger(self.usage_history).read()
 
         nodes = []
         total_cost = 0.0
@@ -1103,7 +1126,8 @@ class AWS(Cloud):
                 running_time = datetime.now(timezone.utc) - instance.launch_time
                 instance_unit_cost = self.get_unit_price_instance(instance)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                total_cost = total_cost + running_cost
+                total_cost = total_cost + self.unrecorded_running_cost(
+                    df, instance.instance_id, instance.launch_time, running_cost)
                 nodes.append([self.get_instance_name(instance),
                                     instance.state['Name'], 
                                     instance.instance_type, 
