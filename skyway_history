@@ -10,7 +10,7 @@ Usage:
   skyway_history -A rcc-gcp -u username
   skyway_history -A rcc-gcp -u username --amend INSTANCE_ID [--dry-run]
   skyway_history -A rcc-gcp -u username --repair-cost [--apply]
-  skyway_history -A rcc-gcp -u username --from-cloud [--apply]
+  skyway_history -A rcc-gcp -u username --from-cloud [--audit-log] [--apply]
 
 The --amend flag detects whether the instance has an unrecorded session
 (i.e., it was restarted after the last PKL entry) and prepends the missing row.
@@ -29,7 +29,9 @@ The --from-cloud flag (GCP only) skips the inference entirely and rebuilds
 Start/End/Cost from the Compute Engine operations log, which records the real
 insert/start/stop/guestTerminate/delete events. It is the authoritative option
 where the operations are still retained; --repair-cost is the fallback for
-older jobs GCE has already aged out.
+older jobs GCE has already aged out. Add --audit-log to read the same events
+from Cloud Audit Logs instead (Admin Activity + System Event, kept 400 days),
+which still covers instances whose operations GCE has aged out or deleted.
 """
 import argparse
 import os
@@ -638,10 +640,13 @@ def _close_at_walltime(account, user_name, all_users, instance_id,
 # Power-state transitions in the Compute Engine operations log. Everything else
 # (reset, setMetadata, upcomingMaintenance, migrateOnHostMaintenance, ...)
 # leaves the instance in whatever state it was already in.
-GCP_RUN_OPS = {'insert', 'start', 'resume'}
+GCP_RUN_OPS = {'insert', 'start', 'resume',
+               # GCE bringing a VM back after host maintenance on its own
+               'compute.instances.automaticRestart'}
 GCP_HALT_OPS = {'stop', 'suspend', 'delete',
                 'compute.instances.guestTerminate',
-                'compute.instances.preempted'}
+                'compute.instances.preempted',
+                'compute.instances.terminateOnHostMaintenance'}
 
 # Skyway stamps its own clock when it records a session, which lands a few
 # seconds after the API operation. Allow a little slack on the leading edge so
@@ -685,6 +690,10 @@ def _fetch_gcp_operations(account):
                 target = str(op.get('targetId', ''))
                 if not target or not op.get('insertTime'):
                     continue
+                # a failed start (e.g. ZONE_RESOURCE_POOL_EXHAUSTED) never
+                # changed the power state
+                if op.get('error'):
+                    continue
                 seen += 1
                 ops.setdefault(target, []).append(
                     (pd.to_datetime(op['insertTime'], utc=True),
@@ -698,6 +707,82 @@ def _fetch_gcp_operations(account):
           f"over {pages} page(s) from the Compute Engine operations log.")
     if pages >= 100:
         print("WARNING: hit the page cap; older operations may be missing.")
+    return ops
+
+
+def _fetch_gcp_audit_events(account, since):
+    """
+    Same shape as _fetch_gcp_operations(), but read from Cloud Audit Logs:
+    Admin Activity (insert/start/stop/delete/...) and System Event
+    (guestTerminate, preempted, terminateOnHostMaintenance). Both are kept for
+    400 days and survive the instance being deleted, unlike the operations log.
+
+    API calls log a first and a last entry per operation; the event time is the
+    first entry's (matching insertTime in the operations log), and operations
+    whose last entry carries an error are dropped.
+    """
+    from google.oauth2 import service_account as gcp_sa
+    import google.auth.transport.requests as gart
+
+    creds = gcp_sa.Credentials.from_service_account_file(
+        account.keyfile, scopes=['https://www.googleapis.com/auth/cloud-platform'])
+    session = gart.AuthorizedSession(creds)
+    url = "https://logging.googleapis.com/v2/entries:list"
+    log_filter = (f'resource.type="gce_instance" '
+                  f'AND protoPayload.serviceName="compute.googleapis.com" '
+                  f'AND timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}" '
+                  f'AND (logName:"cloudaudit.googleapis.com%2Factivity" '
+                  f'OR logName:"cloudaudit.googleapis.com%2Fsystem_event")')
+
+    by_op = {}
+    token, pages = None, 0
+    while pages < 100:
+        body = {'resourceNames': [f"projects/{account.project_id}"],
+                'filter': log_filter, 'orderBy': 'timestamp asc',
+                'pageSize': 1000}
+        if token:
+            body['pageToken'] = token
+        resp = session.post(url, json=body)
+        resp.raise_for_status()
+        payload = resp.json()
+        pages += 1
+        for entry in payload.get('entries') or []:
+            proto = entry.get('protoPayload') or {}
+            method = proto.get('methodName', '')
+            target = str((entry.get('resource') or {}).get('labels', {})
+                         .get('instance_id', ''))
+            if not target or not method:
+                continue
+            # 'v1.compute.instances.start' -> 'start'; system events keep
+            # their full name, as in the operations log
+            kind = method if method.startswith('compute.instances.') \
+                else method.rsplit('.', 1)[-1]
+            op_id = (entry.get('operation') or {}).get('id') or entry.get('insertId')
+            rec = by_op.setdefault(op_id, {'target': target, 'kind': kind,
+                                           'ts': None, 'failed': False})
+            ts = pd.to_datetime(entry['timestamp'], utc=True)
+            if rec['ts'] is None or ts < rec['ts']:
+                rec['ts'] = ts
+            if entry.get('severity') == 'ERROR' or \
+                    (proto.get('status') or {}).get('code'):
+                rec['failed'] = True
+        token = payload.get('nextPageToken')
+        if not token:
+            break
+
+    ops, seen = {}, 0
+    for rec in by_op.values():
+        if rec['failed']:
+            continue
+        seen += 1
+        ops.setdefault(rec['target'], []).append((rec['ts'], rec['kind']))
+    for events in ops.values():
+        events.sort()
+    print(f"Fetched {seen} successful operation(s) for {len(ops)} instance(s) "
+          f"over {pages} page(s) from Cloud Audit Logs since "
+          f"{since.strftime('%Y-%m-%d')}.")
+    if pages >= 100:
+        print("WARNING: hit the page cap; newer operations may be missing.")
     return ops
 
 
@@ -766,7 +851,7 @@ def _match_rows_to_spans(rows, spans):
 
 def _from_cloud(account, vendor_name, user_name, all_users, instance_id,
                 add_missing, drop_duplicates, rebalance, apply_changes,
-                assume_yes):
+                assume_yes, audit_log=False):
     if vendor_name != 'gcp':
         sys.exit(f"--from-cloud is implemented for GCP only (this account is "
                  f"'{vendor_name}'). The other vendors expose no equivalent "
@@ -793,7 +878,17 @@ def _from_cloud(account, vendor_name, user_name, all_users, instance_id,
     print(f"Reconciling {len(targets)} row(s) in {account.usage_history} "
           f"against the cloud ({scope})\n")
 
-    ops = _fetch_gcp_operations(account)
+    if audit_log:
+        starts = pd.to_datetime(df.loc[targets, 'Start'], format='mixed',
+                                utc=True, errors='coerce').dropna()
+        # Admin Activity logs are kept 400 days; start a day before the oldest
+        # targeted row so the span that row opened is included
+        floor = pd.Timestamp.now(tz='UTC') - pd.Timedelta(days=399)
+        since = max(starts.min() - pd.Timedelta(days=1), floor) \
+            if len(starts) else floor
+        ops = _fetch_gcp_audit_events(account, since)
+    else:
+        ops = _fetch_gcp_operations(account)
     print("")
 
     changed, already_ok, still_running = [], [], []
@@ -1039,6 +1134,9 @@ if __name__ == '__main__':
                         help="GCP only: rebuild Start/End/Cost from the Compute Engine "
                              "operations log instead of inferring from the PKL "
                              "(dry-run unless --apply)")
+    parser.add_argument('--audit-log', dest='audit_log', action='store_true', default=False,
+                        help="With --from-cloud: read power events from Cloud Audit Logs "
+                             "(kept 400 days) instead of the short-lived operations log")
     parser.add_argument('--add-missing', dest='add_missing', action='store_true', default=False,
                         help="With --from-cloud: also record real sessions that have no "
                              "ledger row at all")
@@ -1060,6 +1158,7 @@ if __name__ == '__main__':
         sys.exit(f"{' and '.join(modes)} cannot be combined; run them separately.")
 
     for flag, on in (('--add-missing', args.add_missing),
+                     ('--audit-log', args.audit_log),
                      ('--drop-duplicates', args.drop_duplicates)):
         if on and not args.from_cloud:
             sys.exit(f"{flag} only applies with --from-cloud; the cloud operations "
@@ -1083,7 +1182,7 @@ if __name__ == '__main__':
                     args.instance_filter, args.add_missing,
                     args.drop_duplicates, args.rebalance,
                     apply_changes=args.apply_changes and not args.dry_run,
-                    assume_yes=args.assume_yes)
+                    assume_yes=args.assume_yes, audit_log=args.audit_log)
     elif args.repair_cost:
         _repair_cost(account, args.username, args.all_users, args.instance_filter,
                      args.rebalance,
