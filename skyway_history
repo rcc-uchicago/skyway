@@ -10,7 +10,9 @@ Usage:
   skyway_history -A rcc-gcp -u username
   skyway_history -A rcc-gcp -u username --amend INSTANCE_ID [--dry-run]
   skyway_history -A rcc-gcp -u username --repair-cost [--apply]
-  skyway_history -A rcc-gcp -u username --from-cloud [--apply]
+  skyway_history -A rcc-gcp -u username --from-cloud [--audit-log] [--apply]
+  skyway_history -A rcc-gcp -u username --add-untracked --since DATE --until DATE
+                 [--report FILE] [--apply]
 
 The --amend flag detects whether the instance has an unrecorded session
 (i.e., it was restarted after the last PKL entry) and prepends the missing row.
@@ -29,7 +31,18 @@ The --from-cloud flag (GCP only) skips the inference entirely and rebuilds
 Start/End/Cost from the Compute Engine operations log, which records the real
 insert/start/stop/guestTerminate/delete events. It is the authoritative option
 where the operations are still retained; --repair-cost is the fallback for
-older jobs GCE has already aged out.
+older jobs GCE has already aged out. Add --audit-log to read the same events
+from Cloud Audit Logs instead (Admin Activity + System Event, kept 400 days),
+which still covers instances whose operations GCE has aged out or deleted.
+
+The --add-untracked flag (GCP only) bills instances that never reached the
+ledger at all -- e.g. VMs a user created with gcloud from inside a Skyway VM.
+It takes every instance created in [--since, --until) with no PKL row for any
+user, and charges it to -u when Skyway's 'user' label names that user or, for
+unlabelled instances, when the create call came from inside a GCE VM. Anything
+else (labelled for someone else, or created from outside GCP by an unknown
+caller) is listed and left alone. Each real running span becomes one row,
+priced from cloud.yaml; it refuses to write while any type has no price.
 """
 import argparse
 import os
@@ -638,10 +651,13 @@ def _close_at_walltime(account, user_name, all_users, instance_id,
 # Power-state transitions in the Compute Engine operations log. Everything else
 # (reset, setMetadata, upcomingMaintenance, migrateOnHostMaintenance, ...)
 # leaves the instance in whatever state it was already in.
-GCP_RUN_OPS = {'insert', 'start', 'resume'}
+GCP_RUN_OPS = {'insert', 'bulkInsert', 'start', 'resume',
+               # GCE bringing a VM back after host maintenance on its own
+               'compute.instances.automaticRestart'}
 GCP_HALT_OPS = {'stop', 'suspend', 'delete',
                 'compute.instances.guestTerminate',
-                'compute.instances.preempted'}
+                'compute.instances.preempted',
+                'compute.instances.terminateOnHostMaintenance'}
 
 # Skyway stamps its own clock when it records a session, which lands a few
 # seconds after the API operation. Allow a little slack on the leading edge so
@@ -651,6 +667,9 @@ SPAN_LEAD_SLACK = pd.Timedelta(minutes=2)
 # Fallback when a row's Start falls in no span at all (e.g. the session was
 # recorded but the instance never actually came up).
 SPAN_NEAREST_WINDOW = pd.Timedelta(minutes=10)
+
+# entries:list pages of 1000; a busy project logs tens of thousands a month
+MAX_AUDIT_PAGES = 500
 
 
 def _fetch_gcp_operations(account):
@@ -685,6 +704,10 @@ def _fetch_gcp_operations(account):
                 target = str(op.get('targetId', ''))
                 if not target or not op.get('insertTime'):
                     continue
+                # a failed start (e.g. ZONE_RESOURCE_POOL_EXHAUSTED) never
+                # changed the power state
+                if op.get('error'):
+                    continue
                 seen += 1
                 ops.setdefault(target, []).append(
                     (pd.to_datetime(op['insertTime'], utc=True),
@@ -699,6 +722,121 @@ def _fetch_gcp_operations(account):
     if pages >= 100:
         print("WARNING: hit the page cap; older operations may be missing.")
     return ops
+
+
+def _fetch_gcp_audit_events(account, since, with_creations=False):
+    """
+    Same shape as _fetch_gcp_operations(), but read from Cloud Audit Logs:
+    Admin Activity (insert/start/stop/delete/...) and System Event
+    (guestTerminate, preempted, terminateOnHostMaintenance). Both are kept for
+    400 days and survive the instance being deleted, unlike the operations log.
+
+    API calls log a first and a last entry per operation; the event time is the
+    first entry's (matching insertTime in the operations log), and operations
+    whose last entry carries an error are dropped. One bulkInsert operation
+    covers many instances, so operations are keyed per (operation, instance).
+
+    With with_creations=True, also return {instance_id: {...}} describing the
+    successful insert/bulkInsert that created each instance: when, machine
+    type, provisioning model, the 'user' label Skyway stamps, and whether the
+    call came from inside a GCE VM (gcloud reports environment/GCE).
+    """
+    from google.oauth2 import service_account as gcp_sa
+    import google.auth.transport.requests as gart
+
+    creds = gcp_sa.Credentials.from_service_account_file(
+        account.keyfile, scopes=['https://www.googleapis.com/auth/cloud-platform'])
+    session = gart.AuthorizedSession(creds)
+    url = "https://logging.googleapis.com/v2/entries:list"
+    log_filter = (f'resource.type="gce_instance" '
+                  f'AND protoPayload.serviceName="compute.googleapis.com" '
+                  f'AND timestamp>="{since.strftime("%Y-%m-%dT%H:%M:%SZ")}" '
+                  f'AND (logName:"cloudaudit.googleapis.com%2Factivity" '
+                  f'OR logName:"cloudaudit.googleapis.com%2Fsystem_event")')
+
+    by_op, creations = {}, {}
+    token, pages = None, 0
+    while pages < MAX_AUDIT_PAGES:
+        body = {'resourceNames': [f"projects/{account.project_id}"],
+                'filter': log_filter, 'orderBy': 'timestamp asc',
+                'pageSize': 1000}
+        if token:
+            body['pageToken'] = token
+        resp = session.post(url, json=body)
+        resp.raise_for_status()
+        payload = resp.json()
+        pages += 1
+        for entry in payload.get('entries') or []:
+            proto = entry.get('protoPayload') or {}
+            method = proto.get('methodName', '')
+            target = str((entry.get('resource') or {}).get('labels', {})
+                         .get('instance_id', ''))
+            if not target or not method:
+                continue
+            # 'v1.compute.instances.start' -> 'start'; system events keep
+            # their full name, as in the operations log
+            kind = method if method.startswith('compute.instances.') \
+                else method.rsplit('.', 1)[-1]
+            op_id = (entry.get('operation') or {}).get('id') or entry.get('insertId')
+            rec = by_op.setdefault((op_id, target), {'target': target, 'kind': kind,
+                                                     'ts': None, 'failed': False})
+            ts = pd.to_datetime(entry['timestamp'], utc=True)
+            if rec['ts'] is None or ts < rec['ts']:
+                rec['ts'] = ts
+            if entry.get('severity') == 'ERROR' or \
+                    (proto.get('status') or {}).get('code'):
+                rec['failed'] = True
+            if with_creations and kind in ('insert', 'bulkInsert') and \
+                    (entry.get('operation') or {}).get('first'):
+                creations[(op_id, target)] = _creation_info(entry, proto, ts)
+        token = payload.get('nextPageToken')
+        if not token:
+            break
+
+    ops, seen = {}, 0
+    for rec in by_op.values():
+        if rec['failed']:
+            continue
+        seen += 1
+        ops.setdefault(rec['target'], []).append((rec['ts'], rec['kind']))
+    for events in ops.values():
+        events.sort()
+    print(f"Fetched {seen} successful operation(s) for {len(ops)} instance(s) "
+          f"over {pages} page(s) from Cloud Audit Logs since "
+          f"{since.strftime('%Y-%m-%d')}.")
+    if pages >= MAX_AUDIT_PAGES:
+        print("WARNING: hit the page cap; newer operations may be missing.")
+    if not with_creations:
+        return ops
+    created = {}
+    for key, info in creations.items():
+        if key in by_op and not by_op[key]['failed']:
+            created[key[1]] = info
+    return ops, created
+
+
+def _creation_info(entry, proto, ts):
+    """Pull what --add-untracked needs out of an insert/bulkInsert entry."""
+    req = proto.get('request') or {}
+    meta = proto.get('metadata') or {}
+    # instances.insert carries the request body; the per-instance entries of a
+    # bulkInsert carry only metadata.machine_type and metadata.labels
+    labels = {l.get('key'): l.get('value')
+              for l in (req.get('labels') or meta.get('labels') or [])
+              if isinstance(l, dict)}
+    sched = req.get('scheduling') or {}
+    spot = sched.get('provisioningModel') == 'SPOT' or bool(sched.get('preemptible')) \
+        or labels.get('spot') == '1'
+    agent = (proto.get('requestMetadata') or {}).get('callerSuppliedUserAgent') or ''
+    return {'ts': ts,
+            'name': proto.get('resourceName', '').rsplit('/', 1)[-1],
+            'type': (req.get('machineType') or meta.get('machine_type') or '')
+            .rsplit('/', 1)[-1],
+            'spot': spot,
+            'user': labels.get('user'),
+            'in_vm': 'environment/GCE' in agent,
+            'skyway': agent.startswith('libcloud'),
+            'agent': agent.split(' ', 1)[0]}
 
 
 def _spans_from_events(events):
@@ -766,7 +904,7 @@ def _match_rows_to_spans(rows, spans):
 
 def _from_cloud(account, vendor_name, user_name, all_users, instance_id,
                 add_missing, drop_duplicates, rebalance, apply_changes,
-                assume_yes):
+                assume_yes, audit_log=False):
     if vendor_name != 'gcp':
         sys.exit(f"--from-cloud is implemented for GCP only (this account is "
                  f"'{vendor_name}'). The other vendors expose no equivalent "
@@ -793,7 +931,17 @@ def _from_cloud(account, vendor_name, user_name, all_users, instance_id,
     print(f"Reconciling {len(targets)} row(s) in {account.usage_history} "
           f"against the cloud ({scope})\n")
 
-    ops = _fetch_gcp_operations(account)
+    if audit_log:
+        starts = pd.to_datetime(df.loc[targets, 'Start'], format='mixed',
+                                utc=True, errors='coerce').dropna()
+        # Admin Activity logs are kept 400 days; start a day before the oldest
+        # targeted row so the span that row opened is included
+        floor = pd.Timestamp.now(tz='UTC') - pd.Timedelta(days=399)
+        since = max(starts.min() - pd.Timedelta(days=1), floor) \
+            if len(starts) else floor
+        ops = _fetch_gcp_audit_events(account, since)
+    else:
+        ops = _fetch_gcp_operations(account)
     print("")
 
     changed, already_ok, still_running = [], [], []
@@ -1003,6 +1151,119 @@ def _from_cloud(account, vendor_name, user_name, all_users, instance_id,
     print(f"Done. PKL updated: {account.usage_history}")
 
 
+def _add_untracked(account, vendor_name, user_name, since, until, report,
+                   apply_changes, assume_yes):
+    if vendor_name != 'gcp':
+        sys.exit(f"--add-untracked is implemented for GCP only (this account is "
+                 f"'{vendor_name}').")
+
+    df = _load_pkl(account)
+    known = set(df['InstanceID'].astype(str)) if not df.empty else set()
+    print(f"Looking for instances created {since:%Y-%m-%d %H:%M} -> "
+          f"{until:%Y-%m-%d %H:%M} UTC with no row in {account.usage_history}\n")
+
+    ops, created = _fetch_gcp_audit_events(account, since, with_creations=True)
+    print("")
+
+    mine, others, unattributed = [], [], []
+    for iid, info in created.items():
+        if iid in known or not (since <= info['ts'] < until):
+            continue
+        if info['user']:
+            (mine if info['user'] == user_name else others).append((iid, info))
+        elif info['in_vm']:
+            mine.append((iid, info))
+        else:
+            unattributed.append((iid, info))
+
+    rows, running, unpriced, no_span = [], [], {}, []
+    for iid, info in mine:
+        price = account.get_unit_price_by_name(info['type'])
+        spans = _spans_from_events(ops.get(iid, []))
+        if not spans:
+            no_span.append((iid, info))
+        for s_start, s_end, end_op in spans:
+            if s_end is None:
+                running.append((iid, info))
+                continue
+            hours = (s_end - s_start).total_seconds() / 3600.0
+            if price is None or price <= 0:
+                unpriced[info['type'] or '?'] = unpriced.get(info['type'] or '?', 0.0) + hours
+                continue
+            rows.append({'iid': iid, 'name': info['name'], 'type': info['type'],
+                         'spot': info['spot'],
+                         'source': 'user-label' if info['user'] else 'in-VM',
+                         'start': s_start, 'end': s_end,
+                         'end_op': (end_op or '').replace('compute.instances.', ''),
+                         'hours': hours, 'price': price, 'cost': hours * price})
+
+    if rows:
+        r = pd.DataFrame(rows)
+        print(f"Untracked sessions to bill to '{user_name}' "
+              f"({r['iid'].nunique()} instance(s), {len(r)} running span(s)):")
+        agg = r.groupby(['source', 'type']).agg(
+            instances=('iid', 'nunique'), spans=('iid', 'size'),
+            spot=('spot', 'sum'), hours=('hours', 'sum'),
+            price=('price', 'first'), cost=('cost', 'sum')).reset_index()
+        print(tabulate(agg.values.tolist(), headers=list(agg.columns), floatfmt='.4f'))
+        print(f"  first start {r['start'].min():%Y-%m-%d %H:%M:%S}, "
+              f"last end {r['end'].max():%Y-%m-%d %H:%M:%S} UTC; "
+              f"total {r['hours'].sum():.2f} h, ${r['cost'].sum():.4f}")
+        print("  Spot VMs are charged at the cloud.yaml on-demand price, like every "
+              "other Skyway row.\n")
+        if report:
+            r.sort_values('start').to_csv(report, index=False)
+            print(f"  Every row written to {report}\n")
+
+    if unpriced:
+        print("Types with no price in cloud.yaml (add them before applying):")
+        print(tabulate(sorted(unpriced.items()), headers=['Type', 'Hours'], floatfmt='.2f'))
+        print("")
+    if running:
+        print(f"Still running ({len(running)}) — left alone: "
+              f"{', '.join(sorted({i['name'] for _, i in running}))}\n")
+    for title, items in (("No running span found in the log — left alone", no_span),
+                         ("Labelled for another user — left alone", others),
+                         ("Created outside Skyway and outside a VM, owner unknown "
+                          "— left alone", unattributed)):
+        if items:
+            print(f"{title} ({len(items)}):")
+            print(tabulate([[iid, i['name'], i['type'], i['user'] or '', i['agent'],
+                             f"{i['ts']:%Y-%m-%d %H:%M}"] for iid, i in items],
+                           headers=['InstanceID', 'Name', 'Type', 'Label user',
+                                    'Caller', 'Created']))
+            print("")
+
+    if not rows:
+        print("Nothing to write.")
+        return
+    if unpriced:
+        sys.exit("Refusing to write while some types have no price — the bill "
+                 "would be incomplete. Add them to cloud.yaml and re-run.")
+    if not apply_changes:
+        print(f"[DRY RUN] {len(rows)} row(s) would be added for '{user_name}' "
+              f"(+${sum(e['cost'] for e in rows):.4f}). Re-run with --apply to write.")
+        return
+
+    if not assume_yes:
+        confirm = input(f"\nAdd {len(rows)} row(s) to {account.usage_history}? (y/n) ")
+        if confirm.strip().lower() != 'y':
+            print("Aborted — no changes made.")
+            return
+
+    _backup_pkl(account)
+    fmt = '%Y-%m-%dT%H:%M:%S.%f%z'
+    cols = ['User', 'InstanceID', 'InstanceType', 'Start', 'End', 'Cost', 'Balance']
+    new_rows = [[user_name, e['iid'], e['type'], e['start'].strftime(fmt),
+                 e['end'].strftime(fmt), e['cost'], 0.0]
+                for e in sorted(rows, key=lambda e: e['start'], reverse=True)]
+    df = pd.concat([pd.DataFrame(new_rows, columns=cols), df], ignore_index=True)
+    df.to_pickle(account.usage_history)
+    print(f"Added {len(new_rows)} row(s). PKL updated: {account.usage_history}")
+    print("NOTE: added rows carry Balance = 0.0 (the per-row snapshot); the balance "
+          "skyway_usage reports is derived from Cost and is now correct.")
+
+
 if __name__ == '__main__':
     skywayroot = os.environ.get('SKYWAYROOT', '')
     if not skywayroot:
@@ -1039,6 +1300,19 @@ if __name__ == '__main__':
                         help="GCP only: rebuild Start/End/Cost from the Compute Engine "
                              "operations log instead of inferring from the PKL "
                              "(dry-run unless --apply)")
+    parser.add_argument('--audit-log', dest='audit_log', action='store_true', default=False,
+                        help="With --from-cloud: read power events from Cloud Audit Logs "
+                             "(kept 400 days) instead of the short-lived operations log")
+    parser.add_argument('--add-untracked', dest='add_untracked', action='store_true',
+                        default=False,
+                        help="GCP only: bill instances created in [--since, --until) that "
+                             "have no ledger row (dry-run unless --apply)")
+    parser.add_argument('--since', dest='since', default=None,
+                        help="With --add-untracked: start of the window (UTC date/time)")
+    parser.add_argument('--until', dest='until', default=None,
+                        help="With --add-untracked: end of the window, exclusive (UTC)")
+    parser.add_argument('--report', dest='report', default=None, metavar='FILE',
+                        help="With --add-untracked: write every row to this CSV")
     parser.add_argument('--add-missing', dest='add_missing', action='store_true', default=False,
                         help="With --from-cloud: also record real sessions that have no "
                              "ledger row at all")
@@ -1055,15 +1329,30 @@ if __name__ == '__main__':
     modes = [m for m, on in (('--repair-cost', args.repair_cost),
                              ('--from-cloud', args.from_cloud),
                              ('--close-at-walltime', args.close_at_walltime),
+                             ('--add-untracked', args.add_untracked),
                              ('--amend', bool(args.amend_id))) if on]
     if len(modes) > 1:
         sys.exit(f"{' and '.join(modes)} cannot be combined; run them separately.")
 
     for flag, on in (('--add-missing', args.add_missing),
+                     ('--audit-log', args.audit_log),
                      ('--drop-duplicates', args.drop_duplicates)):
         if on and not args.from_cloud:
             sys.exit(f"{flag} only applies with --from-cloud; the cloud operations "
                      f"log is what identifies the rows it acts on.")
+
+    if args.add_untracked:
+        if not (args.since and args.until):
+            sys.exit("--add-untracked needs both --since and --until.")
+        try:
+            since = pd.Timestamp(args.since, tz='UTC')
+            until = pd.Timestamp(args.until, tz='UTC')
+        except ValueError as e:
+            sys.exit(f"Bad --since/--until: {e}")
+        if since >= until:
+            sys.exit("--since must be before --until.")
+    elif args.since or args.until or args.report:
+        sys.exit("--since/--until/--report only apply with --add-untracked.")
 
     vendor_name = _infer_vendor(args.account, args.provider)
     if vendor_name not in SUPPORTED_VENDORS:
@@ -1083,7 +1372,12 @@ if __name__ == '__main__':
                     args.instance_filter, args.add_missing,
                     args.drop_duplicates, args.rebalance,
                     apply_changes=args.apply_changes and not args.dry_run,
-                    assume_yes=args.assume_yes)
+                    assume_yes=args.assume_yes, audit_log=args.audit_log)
+    elif args.add_untracked:
+        _add_untracked(account, vendor_name, args.username, since, until,
+                       args.report,
+                       apply_changes=args.apply_changes and not args.dry_run,
+                       assume_yes=args.assume_yes)
     elif args.repair_cost:
         _repair_cost(account, args.username, args.all_users, args.instance_filter,
                      args.rebalance,

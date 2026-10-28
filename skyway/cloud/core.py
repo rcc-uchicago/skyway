@@ -3,6 +3,7 @@
 
 # Maintainer: Yuxing Peng, Trung Nguyen
 
+import fcntl
 import os
 import pwd
 from datetime import datetime, timezone
@@ -71,6 +72,87 @@ def is_projected_cost(cost, unit_price, epsilon=0.01):
 
 
 # Provide the API for child classes to override
+
+USAGE_COLUMNS = ['User', 'InstanceID', 'InstanceType', 'Start', 'End', 'Cost', 'Balance']
+
+
+class UsageLedger():
+    """
+    Exclusive lock on an account's usage-history PKL.
+
+    A launch checks the budget, creates the instance and only then records
+    it, and creating an instance takes a minute or more. Launches running
+    concurrently all passed the check against the same ledger, none of them
+    seeing the others, and together went over the budget. create_nodes and
+    restart_nodes hold this lock from the budget check until the session is
+    recorded, so concurrent launches on one account go one at a time.
+
+    The lock is a POSIX record lock (fcntl), which GPFS honours across nodes,
+    taken on the PKL itself: users can write the PKL but cannot create files
+    next to it. The kernel drops it when the process exits, so a killed
+    launch does not leave it held. A POSIX lock is also dropped as soon as
+    the process closes *any* descriptor on the file, so while it is held the
+    PKL must be read and written through read() and write() only, never with
+    pd.read_pickle(path) or df.to_pickle(path).
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self._f = None
+
+    def acquire(self):
+        if self._f is not None:
+            return self
+        try:
+            f = open(self.path, 'r+b')
+        except FileNotFoundError:
+            # nothing recorded yet, so nothing to lock
+            return self
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("Waiting for another launch on this account to be recorded ...")
+            try:
+                fcntl.lockf(f, fcntl.LOCK_EX)
+            except BaseException:
+                f.close()
+                raise
+        self._f = f
+        return self
+
+    def release(self):
+        if self._f is None:
+            return
+        try:
+            fcntl.lockf(self._f, fcntl.LOCK_UN)
+        finally:
+            self._f.close()
+            self._f = None
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def read(self):
+        if self._f is None:
+            if os.path.isfile(self.path):
+                return pd.read_pickle(self.path)
+            return pd.DataFrame([], columns=USAGE_COLUMNS)
+        self._f.seek(0)
+        return pd.read_pickle(self._f)
+
+    def write(self, df):
+        if self._f is None:
+            df.to_pickle(self.path)
+            return
+        self._f.seek(0)
+        self._f.truncate()
+        df.to_pickle(self._f)
+        self._f.flush()
+        os.fsync(self._f.fileno())
+
 
 class Cloud():
 
@@ -202,6 +284,93 @@ class Cloud():
         accumulating_cost = 0
         remaining_balance = 0
         return accumulating_cost, remaining_balance
+
+    def get_available_balance(self, user_name, df=None):
+        """
+        Return (budget, usage, available) for user_name, where usage is the
+        recorded cost, including the projections of running sessions, plus the
+        running cost the ledger does not hold yet (see
+        unrecorded_running_cost). Pass the DataFrame read under a UsageLedger
+        lock; reading the PKL by path here would drop that lock.
+        """
+        if df is None:
+            df = UsageLedger(self.usage_history).read()
+        budget = float(self.users[user_name]['budget'])
+        rows = df.loc[df['User'] == user_name].astype({'Cost': float})
+        usage = rows['Cost'].sum() + self.get_running_cost(verbose=False, user_name=user_name, df=df)
+        return budget, usage, budget - usage
+
+    def unrecorded_running_cost(self, df, instance_id, session_start, running_cost):
+        """
+        The part of a running instance's live cost that the ledger does not
+        already hold.
+
+        create_nodes and restart_nodes record each session with its cost
+        projected to the walltime, so the recorded usage already includes it;
+        adding the live cost on top counted the session twice. A session with
+        no row (started outside Skyway) counts in full, and one that outlives
+        its projection counts the excess.
+        """
+        recorded = self._recorded_session_cost(df, instance_id, session_start)
+        if recorded is None:
+            return running_cost
+        return max(0.0, running_cost - recorded)
+
+    def _recorded_session_cost(self, df, instance_id, session_start):
+        """Cost the ledger holds for the session that began at session_start, or None."""
+        if df is None or df.empty:
+            return None
+        idx = self._find_session_row(df, instance_id, session_start)
+        if idx is None:
+            return None
+        try:
+            return float(df.loc[idx, 'Cost'])
+        except (TypeError, ValueError):
+            return None
+
+    def get_running_sessions(self, user_name):
+        """
+        The user's running instances, as dicts with 'id', 'start' (the start
+        of the current session), 'cost' (live cost so far) and 'row' (the
+        line get_running_cost prints). None if the backend cannot list them,
+        in which case get_spending falls back to get_running_cost.
+        """
+        return None
+
+    def get_spending(self, user_name):
+        """
+        Return (budget, spent, reserved, balance) for user_name.
+
+        spent    -- finished sessions, plus the live cost of running ones so far
+        reserved -- what is left of each running session's cost projected to
+                    its walltime: held back so new launches cannot overdraw
+        balance  -- budget - spent - reserved, the same balance the budget
+                    check in create_nodes uses
+
+        The ledger records a running session at its projected cost; this
+        splits that into the part already spent and the part still reserved.
+        A session that has outrun its projection is all spent, and one with no
+        row (started outside Skyway) counts as spent in full.
+        """
+        budget = float(self.get_budget(user_name=user_name, verbose=False))
+        recorded, _ = self.get_cost_and_usage_from_db(user_name=user_name)
+        recorded = float(recorded)
+        sessions = self.get_running_sessions(user_name)
+        if sessions is None:
+            running = float(self.get_running_cost(verbose=False, user_name=user_name))
+            return budget, recorded + running, 0.0, budget - recorded - running
+
+        df = UsageLedger(self.usage_history).read()
+        spent, reserved = recorded, 0.0
+        for session in sessions:
+            live = session['cost']
+            projected = self._recorded_session_cost(df, session['id'], session['start'])
+            if projected is None:
+                spent += live
+            else:
+                spent += live - projected
+                reserved += max(0.0, projected - live)
+        return budget, spent, reserved, budget - spent - reserved
 
     def get_usage_history_from_db(self, user_name):
         '''
@@ -502,7 +671,7 @@ class Cloud():
         '''
         pass
 
-    def get_running_cost(self, verbose=True):
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
         '''
         get the running cost of all the nodes (aka instances) (from the vendor API for running time and the unit cost)
         '''

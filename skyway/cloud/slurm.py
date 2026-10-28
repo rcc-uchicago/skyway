@@ -480,7 +480,7 @@ class SLURMCluster(Cloud):
             print("", file=output_str)
         return nodes, output_str
 
-    def get_running_cost(self, verbose=True, user_name=None):
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
         total_cost = 0.0
         if user_name is None:
             user_name = os.environ['USER']

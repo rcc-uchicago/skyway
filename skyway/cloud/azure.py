@@ -971,7 +971,7 @@ class AZURE(Cloud):
                 return power_state.lower()
         return 'unknown'
 
-    def get_running_cost(self, verbose=True, user_name=None):
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
 
         current_time = datetime.now(timezone.utc)
         if user_name is None:

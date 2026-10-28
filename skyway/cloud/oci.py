@@ -17,7 +17,7 @@ from tabulate import tabulate
 import time
 import traceback
 
-from .core import Cloud, parse_walltime, is_capacity_error
+from .core import Cloud, UsageLedger, parse_walltime, is_capacity_error
 from .. import utils
 
 from colorama import Fore
@@ -159,10 +159,7 @@ class OCI(Cloud):
 
         user_name = os.environ['USER']
         user_budget = self.get_budget(user_name=user_name, verbose=False)
-        usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-        running_cost = self.get_running_cost(verbose=False)
-        usage = usage + running_cost
-        remaining_balance = user_budget - usage
+        _, usage, remaining_balance = self.get_available_balance(user_name)
         unit_price = self.vendor['node-types'][node_type]['price']
 
         if walltime is None or walltime == "":
@@ -189,114 +186,124 @@ class OCI(Cloud):
 
         count = len(node_names)      
         node_name = node_names[0]
-        print(Fore.BLUE + f"Allocating {count} instance ...", end="\n")
+        # hold the ledger from the budget check until this session is
+        # recorded, so concurrent launches cannot all pass the check against
+        # the same balance (see UsageLedger)
+        ledger = UsageLedger(self.usage_history).acquire()
+        try:
+            _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+            if remaining_balance <= 0 or remaining_balance < projected_cost:
+                print(f"Available: ${remaining_balance:.3f}")
+                print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                return
 
-        # ImageID and KeyName provided by the account then user can connect to the running node
-        #   if ImageID is from the vendor, KeyName from the account, ssh connection is denied
+            print(Fore.BLUE + f"Allocating {count} instance ...", end="\n")
 
-        vnic_details = oci.core.models.CreateVnicDetails(
-            subnet_id=self.account['subnet_id'],
-            assign_public_ip=True,
-            display_name='my_instance_vnic',
-            hostname_label=node_name
-        )
+            # ImageID and KeyName provided by the account then user can connect to the running node
+            #   if ImageID is from the vendor, KeyName from the account, ssh connection is denied
 
-        public_key_file = self.account_path + "/" + self.account['public_key']
-        ssh_pub_key = open(public_key_file).read()
+            vnic_details = oci.core.models.CreateVnicDetails(
+                subnet_id=self.account['subnet_id'],
+                assign_public_ip=True,
+                display_name='my_instance_vnic',
+                hostname_label=node_name
+            )
+
+            public_key_file = self.account_path + "/" + self.account['public_key']
+            ssh_pub_key = open(public_key_file).read()
 
        
-        list_availability_domains_response = oci.pagination.list_call_get_all_results(
-            self.identity_client.list_availability_domains,
-            self.account['compartment_id']
-        )
-        all_ads = list_availability_domains_response.data
-
-        if location:
-            preferred_ad = next((ad for ad in all_ads if ad.name == location), all_ads[0])
-            ads_to_try = [preferred_ad] + [ad for ad in all_ads if ad.name != preferred_ad.name]
-        else:
-            ads_to_try = all_ads
-
-        vm_image = self.account['image_id']
-        if image_id != "":
-            vm_image = image_id
-
-        instance_type_name = self.vendor['node-types'][node_type]['name']
-        instance = None
-        capacity_hit = False  # some AD was out of stock
-        for ad_idx, availability_domain in enumerate(ads_to_try):
-            print(f"\nLocation: {availability_domain.name}\n")
-            instance_details = oci.core.models.LaunchInstanceDetails(
-                compartment_id = self.account['compartment_id'],
-                availability_domain = availability_domain.name,
-                shape = instance_type_name,
-                shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=8),
-                display_name = node_name,
-                create_vnic_details = vnic_details,
-                image_id = vm_image,
-                metadata = {
-                    'ssh_authorized_keys': ssh_pub_key,
-                    'Name': node_name,
-                    'User': user_name,
-                    'node_type': instance_type_name,
-                }
+            list_availability_domains_response = oci.pagination.list_call_get_all_results(
+                self.identity_client.list_availability_domains,
+                self.account['compartment_id']
             )
-            try:
-                launch_instance_response = self.compute_client_composite_operations.launch_instance_and_wait_for_state(
-                    instance_details,
-                    wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_RUNNING]
+            all_ads = list_availability_domains_response.data
+
+            if location:
+                preferred_ad = next((ad for ad in all_ads if ad.name == location), all_ads[0])
+                ads_to_try = [preferred_ad] + [ad for ad in all_ads if ad.name != preferred_ad.name]
+            else:
+                ads_to_try = all_ads
+
+            vm_image = self.account['image_id']
+            if image_id != "":
+                vm_image = image_id
+
+            instance_type_name = self.vendor['node-types'][node_type]['name']
+            instance = None
+            capacity_hit = False  # some AD was out of stock
+            for ad_idx, availability_domain in enumerate(ads_to_try):
+                print(f"\nLocation: {availability_domain.name}\n")
+                instance_details = oci.core.models.LaunchInstanceDetails(
+                    compartment_id = self.account['compartment_id'],
+                    availability_domain = availability_domain.name,
+                    shape = instance_type_name,
+                    shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=8),
+                    display_name = node_name,
+                    create_vnic_details = vnic_details,
+                    image_id = vm_image,
+                    metadata = {
+                        'ssh_authorized_keys': ssh_pub_key,
+                        'Name': node_name,
+                        'User': user_name,
+                        'node_type': instance_type_name,
+                    }
                 )
-                instance = launch_instance_response.data
-                if ad_idx > 0:
-                    print(f"  (using fallback AD: {availability_domain.name})")
-                break
-            except oci.exceptions.ServiceError as e:
-                capacity_hit = capacity_hit or is_capacity_error(e)
-                #print(f'- AD {availability_domain.name}: {instance_type_name} is not available.')
-                if ad_idx == 0 and len(ads_to_try) > 1:
-                    pass
-                    #print(f"  Retry in other availability domains:")
+                try:
+                    launch_instance_response = self.compute_client_composite_operations.launch_instance_and_wait_for_state(
+                        instance_details,
+                        wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_RUNNING]
+                    )
+                    instance = launch_instance_response.data
+                    if ad_idx > 0:
+                        print(f"  (using fallback AD: {availability_domain.name})")
+                    break
+                except oci.exceptions.ServiceError as e:
+                    capacity_hit = capacity_hit or is_capacity_error(e)
+                    #print(f'- AD {availability_domain.name}: {instance_type_name} is not available.')
+                    if ad_idx == 0 and len(ads_to_try) > 1:
+                        pass
+                        #print(f"  Retry in other availability domains:")
 
-        if instance is None:
-            print(f"Failed to create {node_name} in any available AD.")
-            self.capacity_exhausted = capacity_hit
-            return {}
+            if instance is None:
+                print(f"Failed to create {node_name} in any available AD.")
+                self.capacity_exhausted = capacity_hit
+                return {}
 
-        nodes = {}
-        # .pem file is the private key of the local machine that has a correponding public key listed
-        # as in ~/.ssh/authorized_keys on the node
-        path = os.environ['SKYWAYROOT'] + '/etc/accounts/'
-        pem_file_full_path = path + self.account['private_key']
-        username = self.vendor['username']
-        public_ip = self.get_host_ip(instance.id)
+            nodes = {}
+            # .pem file is the private key of the local machine that has a correponding public key listed
+            # as in ~/.ssh/authorized_keys on the node
+            path = os.environ['SKYWAYROOT'] + '/etc/accounts/'
+            pem_file_full_path = path + self.account['private_key']
+            username = self.vendor['username']
+            public_ip = self.get_host_ip(instance.id)
 
-        # record node_type, launch time
-        instance_type = str(self.vendor['node-types'][node_type]['name'])
-        launch_time = instance.time_created.strftime("%Y-%m-%dT%H:%M:%S.%f%z")
-        nodes[node_names[0]] = [instance_type, launch_time, str(public_ip)]
+            # record node_type, launch time
+            instance_type = str(self.vendor['node-types'][node_type]['name'])
+            launch_time = instance.time_created.strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+            nodes[node_names[0]] = [instance_type, launch_time, str(public_ip)]
 
-        print(f"\n\u2713 Created instance: {instance.display_name}")
+            print(f"\n\u2713 Created instance: {instance.display_name}")
 
-        # record the running time and cost at launch time and expected walltime
-        # then if destroy_nodes() is invoked then updated the end time and cost
+            # record the running time and cost at launch time and expected walltime
+            # then if destroy_nodes() is invoked then updated the end time and cost
             
-        running_time = timedelta(hours=walltime_hours)
-        instance_unit_cost = self.get_unit_price_instance(instance)
-        projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-        usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-        end_time = instance.time_created + running_time
+            running_time = timedelta(hours=walltime_hours)
+            instance_unit_cost = self.get_unit_price_instance(instance)
+            projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
+            # read through the ledger: reading the PKL by path would drop the lock
+            df = ledger.read()
+            remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
+            end_time = instance.time_created + running_time
 
-        # store the record into the database
-        data = [user_name, instance.id, instance_type,
-                launch_time, end_time, projected_running_cost, remaining_balance]
+            # store the record into the database
+            data = [user_name, instance.id, instance_type,
+                    launch_time, end_time, projected_running_cost, remaining_balance]
 
-        if os.path.isfile(self.usage_history):
-            df = pd.read_pickle(self.usage_history)
-        else:
-            df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
-
-        df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-        df.to_pickle(self.usage_history)
+            df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+            ledger.write(df)
+        finally:
+            ledger.release()
         
         print("\u2713 Preparing the instance...")
         time.sleep(30)
@@ -649,10 +656,7 @@ class OCI(Cloud):
                     continue
 
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-                running_cost = self.get_running_cost(verbose=False)
-                usage = usage + running_cost
-                remaining_balance = user_budget - usage
+                _, usage, remaining_balance = self.get_available_balance(user_name)
                 unit_price = self.get_unit_price_instance(instance)
                 projected_cost = unit_price * walltime_hours
 
@@ -671,32 +675,42 @@ class OCI(Cloud):
                     if response == 'n':
                         return
 
-                print(Fore.BLUE + f"Starting an instance ...\n", end=" ")
+                # hold the ledger from the budget check until this session is
+                # recorded, so concurrent restarts cannot all pass the check against
+                # the same balance (see UsageLedger)
+                ledger = UsageLedger(self.usage_history).acquire()
+                try:
+                    _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+                    if remaining_balance <= 0 or remaining_balance < projected_cost:
+                        print(f"Available: ${remaining_balance:.3f}")
+                        print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                        return
 
-                self.compute_client_composite_operations.instance_action_and_wait_for_state(
-                    instance.id,
-                    'START',
-                    wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_RUNNING]
-                )
+                    print(Fore.BLUE + f"Starting an instance ...\n", end=" ")
 
-                # record the new session before the SSH step, so the session is
-                # accounted for even if scheduling the shutdown fails
-                current_time = datetime.now(timezone.utc)
-                session_end = current_time + timedelta(hours=walltime_hours)
+                    self.compute_client_composite_operations.instance_action_and_wait_for_state(
+                        instance.id,
+                        'START',
+                        wait_for_states=[oci.core.models.Instance.LIFECYCLE_STATE_RUNNING]
+                    )
 
-                data = [user_name, instance.id, instance.shape,
-                        current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
-                        session_end.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
-                        projected_cost, remaining_balance]
+                    # record the new session before the SSH step, so the session is
+                    # accounted for even if scheduling the shutdown fails
+                    current_time = datetime.now(timezone.utc)
+                    df = ledger.read()
+                    remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
+                    session_end = current_time + timedelta(hours=walltime_hours)
 
-                if os.path.isfile(self.usage_history):
-                    df = pd.read_pickle(self.usage_history)
-                else:
-                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+                    data = [user_name, instance.id, instance.shape,
+                            current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                            session_end.strftime('%Y-%m-%dT%H:%M:%S.%f%z'),
+                            projected_cost, remaining_balance]
 
-                # prepend so this session is the first match for this instance ID
-                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-                df.to_pickle(self.usage_history)
+                    # prepend so this session is the first match for this instance ID
+                    df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                    ledger.write(df)
+                finally:
+                    ledger.release()
 
                 time.sleep(30)
 
@@ -989,15 +1003,10 @@ class OCI(Cloud):
             return self.vendor['node-types'][node_type]['price']
         return -1.0
 
-    def get_running_cost(self, verbose=True, user_name=None):
-        instances = self.get_instances()
-        if user_name is None:
-            user_name = os.environ['USER']
+    def get_running_sessions(self, user_name):
+        sessions = []
+        for instance in self.get_instances():
 
-        nodes = []
-        total_cost = 0.0
-        for instance in instances:
-            
             if self.get_instance_name(instance) in self.account['protected_nodes']:
                 continue
 
@@ -1006,22 +1015,35 @@ class OCI(Cloud):
                 if user_name != node_user_name:
                     continue
 
-                launch_time_str = instance.time_created.strftime("%Y-%m-%dT%H:%M:%S.%f%z")
                 running_time = datetime.now(timezone.utc) - instance.time_created
                 instance_unit_cost = self.get_unit_price_instance(instance)
                 running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                total_cost = total_cost + running_cost
-                nodes.append([self.get_instance_name(instance),
-                                    instance.state['Name'], 
-                                    instance.shape, 
-                                    instance.instance_id,
-                                    running_time,
-                                    running_cost])
+                sessions.append({'id': instance.id, 'start': instance.time_created, 'cost': running_cost,
+                                 'row': [self.get_instance_name(instance),
+                                         instance.lifecycle_state,
+                                         instance.shape,
+                                         instance.id,
+                                         running_time,
+                                         running_cost]})
+        return sessions
+
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
+        '''
+        Live cost of the user's running instances that the usage history does
+        not already hold (see unrecorded_running_cost). Pass df when the PKL
+        is locked by a UsageLedger, so it is not read again by path.
+        '''
+        if user_name is None:
+            user_name = os.environ['USER']
+        if df is None:
+            df = UsageLedger(self.usage_history).read()
+        sessions = self.get_running_sessions(user_name)
+        total_cost = sum(self.unrecorded_running_cost(df, s['id'], s['start'], s['cost'])
+                         for s in sessions)
         if verbose == True:
-            print(tabulate(nodes, headers=['Name', 'Status', 'Type', 'Instance ID', 'ElapsedTime', 'RunningCost']))
+            print(tabulate([s['row'] for s in sessions], headers=['Name', 'Status', 'Type', 'Instance ID', 'ElapsedTime', 'RunningCost']))
 
         return total_cost
-    
 
     def get_availability_domain(identity, compartment_id):
         list_availability_domains_response = oci.pagination.list_call_get_all_results(

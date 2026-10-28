@@ -358,6 +358,60 @@ class TestCreateNodes(GCPTestCase):
         self.assertNotIn('STOCKOUT', printed)
         self.assertIn('out of capacity', printed)
 
+    def test_budget_is_checked_for_each_node(self):
+        """A request for several nodes must be charged for each of them: with
+        room for one projection, only the first node is created."""
+        self._stub_finances()
+        self.gcp.get_available_balance = MagicMock(
+            side_effect=[(100.0, 99.96, 0.04), (100.0, 99.96, 0.04), (100.0, 100.01, -0.01)])
+        self.gcp.driver.create_node.return_value = _make_node(public_ips=[])
+        self.gcp.driver.wait_until_running.return_value = [(_make_node(), ['1.2.3.4'])]
+        with patch.dict(os.environ, {'USER': 'testuser', 'SKYWAYROOT': '/tmp'}), \
+             patch('subprocess.run',
+                   return_value=MagicMock(stdout='ssh-rsa AAAA key', returncode=0)), \
+             patch('skyway.cloud.gcp.time.sleep'), \
+             patch('skyway.cloud.gcp.utils.ssh_until_success'), \
+             patch('builtins.print'):
+            nodes = self.gcp.create_nodes('t1', ['node-a', 'node-b'],
+                                          need_confirmation=False, walltime='00:15:00')
+        self.assertEqual(list(nodes), ['node-a'])
+        self.assertEqual(self.gcp.driver.create_node.call_count, 1)
+
+    def test_launch_is_recorded_while_the_ledger_is_locked(self):
+        """The row must be written before the lock is released, and through
+        the locked handle (a write by path would drop the lock)."""
+        self._stub_finances()
+        pd.DataFrame([], columns=['User', 'InstanceID', 'InstanceType', 'Start',
+                                  'End', 'Cost', 'Balance']).to_pickle(self.gcp.usage_history)
+        events = []
+        from skyway.cloud import core
+        real_write, real_release = core.UsageLedger.write, core.UsageLedger.release
+
+        def write(ledger, df):
+            events.append(('write', ledger._f is not None))
+            real_write(ledger, df)
+
+        def release(ledger):
+            if ledger._f is not None:
+                events.append(('release', True))
+            real_release(ledger)
+
+        self.gcp.driver.create_node.return_value = _make_node(public_ips=[])
+        self.gcp.driver.wait_until_running.return_value = [(_make_node(), ['1.2.3.4'])]
+        with patch.dict(os.environ, {'USER': 'testuser', 'SKYWAYROOT': '/tmp'}), \
+             patch('subprocess.run',
+                   return_value=MagicMock(stdout='ssh-rsa AAAA key', returncode=0)), \
+             patch('skyway.cloud.gcp.time.sleep'), \
+             patch('skyway.cloud.gcp.utils.ssh_until_success'), \
+             patch.object(core.UsageLedger, 'write', write), \
+             patch.object(core.UsageLedger, 'release', release), \
+             patch('builtins.print'):
+            self.gcp.create_nodes('t1', ['test-node'], need_confirmation=False,
+                                  walltime='00:30:00')
+        self.assertEqual(events, [('write', True), ('release', True)])
+        df = pd.read_pickle(self.gcp.usage_history)
+        self.assertEqual(list(df['InstanceID']), ['node-id-1'])
+
     def _attached_service_account(self):
         return self.gcp.driver.create_node.call_args.kwargs['ex_service_accounts'][0]['email']
 
@@ -570,6 +624,78 @@ class TestGetRunningCost(GCPTestCase):
         cost = self._run({})
         # no lastStartTimestamp: the session began at creation, 170 h ago
         self.assertAlmostEqual(cost, 17.0, places=6)
+
+    def _write_ledger(self, rows):
+        pd.DataFrame(rows, columns=['User', 'InstanceID', 'InstanceType', 'Start',
+                                    'End', 'Cost', 'Balance']).to_pickle(self.gcp.usage_history)
+
+    def test_session_recorded_with_projection_is_not_counted_again(self):
+        """The usage already holds the projected cost of a session launched by
+        Skyway; its live cost must not be added on top."""
+        self._write_ledger([['testuser', 'node-id-1', 'n1-standard-2', self._LAST_START,
+                             '2024-01-08T10:00:00.000000+0000', 1.0, 99.0]])
+        cost = self._run({'lastStartTimestamp': self._LAST_START})
+        self.assertEqual(cost, 0.0)
+
+    def test_session_past_its_projection_counts_the_excess(self):
+        self._write_ledger([['testuser', 'node-id-1', 'n1-standard-2', self._LAST_START,
+                             '2024-01-08T01:30:00.000000+0000', 0.15, 99.85]])
+        cost = self._run({'lastStartTimestamp': self._LAST_START})
+        self.assertAlmostEqual(cost, 0.05, places=6)
+
+    def test_only_an_older_session_recorded_counts_in_full(self):
+        """A row from an earlier session does not cover the current one."""
+        self._write_ledger([['testuser', 'node-id-1', 'n1-standard-2', self._CREATED,
+                             '2024-01-01T10:00:00.000000+0000', 1.0, 99.0]])
+        cost = self._run({'lastStartTimestamp': self._LAST_START})
+        self.assertAlmostEqual(cost, 0.2, places=6)
+
+    def _spending(self, rows):
+        self._write_ledger(rows)
+        self.gcp.get_budget = MagicMock(return_value=100.0)
+        self.gcp.get_cost_and_usage_from_db = MagicMock(
+            return_value=(sum(r[5] for r in rows), 0.0))
+        node = _make_node()
+        node.extra['creationTimestamp'] = self._CREATED
+        node.extra['selfLink'] = (
+            'https://www.googleapis.com/compute/v1/projects/test-project'
+            '/zones/us-central1-b/instances/test-node')
+        self.gcp.driver.list_nodes.return_value = [node]
+        self.gcp._raw_instance_cache = {}
+        self.gcp.driver.connection.request.return_value = MagicMock(
+            object={'lastStartTimestamp': self._LAST_START})
+        self.gcp.get_unit_price_instance = MagicMock(return_value=0.1)
+        with patch('skyway.cloud.gcp.datetime') as mock_dt:
+            mock_dt.now.return_value = self._NOW
+            mock_dt.strptime = datetime.strptime
+            return self.gcp.get_spending('testuser')
+
+    def test_spending_splits_a_running_session_into_spent_and_reserved(self):
+        """2 h into a session projected at $1.00 (10 h): $0.20 spent, $0.80
+        reserved, on top of $5 of finished sessions."""
+        budget, spent, reserved, balance = self._spending([
+            ['testuser', 'node-id-1', 'n1-standard-2', self._LAST_START,
+             '2024-01-08T10:00:00.000000+0000', 1.0, 94.0],
+            ['testuser', 'node-id-1', 'n1-standard-2', self._CREATED,
+             '2024-01-01T10:00:00.000000+0000', 5.0, 95.0]])
+        self.assertAlmostEqual(spent, 5.2, places=6)
+        self.assertAlmostEqual(reserved, 0.8, places=6)
+        self.assertAlmostEqual(balance, 94.0, places=6)
+
+    def test_spending_of_a_session_past_its_projection_is_all_spent(self):
+        budget, spent, reserved, balance = self._spending([
+            ['testuser', 'node-id-1', 'n1-standard-2', self._LAST_START,
+             '2024-01-08T01:30:00.000000+0000', 0.15, 99.85]])
+        self.assertAlmostEqual(spent, 0.2, places=6)
+        self.assertEqual(reserved, 0.0)
+        self.assertAlmostEqual(balance, 99.8, places=6)
+
+    def test_spending_of_an_unrecorded_session_is_all_spent(self):
+        budget, spent, reserved, balance = self._spending([
+            ['testuser', 'node-id-1', 'n1-standard-2', self._CREATED,
+             '2024-01-01T10:00:00.000000+0000', 5.0, 95.0]])
+        self.assertAlmostEqual(spent, 5.2, places=6)
+        self.assertEqual(reserved, 0.0)
 
     def test_skips_node_with_no_usable_timestamp(self):
         node = _make_node()

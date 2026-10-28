@@ -245,12 +245,8 @@ class InstanceDescriptor:
         self.user = os.environ['USER']
 
     def getUsage(self, user_name):
-        # retrieve from database for the given account
-        user_budget = self.account.get_budget(user_name=user_name, verbose=False)
-        accumulating_cost, _ = self.account.get_cost_and_usage_from_db(user_name=user_name)
-        running_cost = self.account.get_running_cost(verbose=False, user_name=user_name)
-        remaining_balance = float(user_budget) - float(accumulating_cost) - float(running_cost)
-        return user_budget, accumulating_cost, running_cost, remaining_balance
+        # (budget, spent, reserved, balance) from the database and the running instances
+        return self.account.get_spending(user_name)
 
     def getUsageHistory(self, user_name):
         df = self.account.get_usage_history_from_db(user_name=user_name)
@@ -322,11 +318,11 @@ if __name__ == "__main__":
         print("")
 
     # usage
-    headers = ["User", 'Allocation', 'Usage', 'Running', 'Balance']
+    headers = ["User", 'Allocation', 'Spent', 'Reserved', 'Balance']
     data = []
     for uname in users_to_show:
-        user_budget, usage, running_cost, balance = instanceDescriptor.getUsage(uname)
-        data.append([uname, user_budget, f"${usage:.4f}", f"${running_cost:.4f}", f"${balance:.4f}"])
+        user_budget, spent, reserved, balance = instanceDescriptor.getUsage(uname)
+        data.append([uname, f"{user_budget:g}", f"${spent:.4f}", f"${reserved:.4f}", f"${balance:.4f}"])
     print(tabulate(data, headers=headers))
 
     if byjob == True:
@@ -342,8 +338,11 @@ if __name__ == "__main__":
                 print(df)
 
     print("NOTE:")
-    print("  + Running: live cost of currently active instances.")
-    print("  + Usage and balance will be updated in the database after instances are terminated or stopped.")
+    print("  + Spent: finished sessions plus the cost so far of running instances.")
+    print("  + Reserved: the rest of each running instance's cost up to its walltime,")
+    print("    held so that new instances cannot overdraw the budget.")
+    print("  + Balance = Allocation - Spent - Reserved. Stopping an instance before its")
+    print("    walltime returns the unused part of its reservation.")
     if byjob == True:
         print("  + An upward jump in Balance between two jobs indicates a budget adjustment.")
         print("    The jump size equals the amount added (new_budget - old_budget).")
