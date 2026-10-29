@@ -66,7 +66,7 @@ class GCPTestCase(unittest.TestCase):
         self.gcp.account_name = 'test-gcp'
         self.gcp.tpu_client = None
         self.gcp.project_id = 'test-project'
-        self.gcp.my_ssh_private_key = '~/.my_gcp_ssh_key.pem'
+        self.gcp.my_ssh_private_key = '~/.ssh/skyway_gcp'
         self.gcp.usage_history = f'/tmp/skyway_ci_{os.getpid()}.pkl'
         self.gcp.post_boot_script = ''
         self.gcp.users = {'testuser': {'budget': 100.0}}
@@ -88,6 +88,36 @@ class GCPTestCase(unittest.TestCase):
     def tearDown(self):
         if os.path.exists(self.gcp.usage_history):
             os.remove(self.gcp.usage_history)
+
+
+# ---------------------------------------------------------------------------
+# get_ssh_keys_metadata
+# ---------------------------------------------------------------------------
+
+class TestSshKeysMetadata(GCPTestCase):
+    """Instances trust the public key of their user and, if configured, the
+    admin public key for the login skyway-admin -- never a shared user key."""
+
+    def _run(self):
+        with patch('subprocess.run',
+                   return_value=MagicMock(stdout='ssh-ed25519 USERKEY testuser@skyway\n')):
+            return self.gcp.get_ssh_keys_metadata('testuser')
+
+    def test_user_key_only_without_admin_key(self):
+        self.assertEqual(self._run(), 'testuser:ssh-ed25519 USERKEY testuser@skyway')
+
+    def test_admin_key_is_added_for_skyway_admin(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        os.makedirs(os.path.join(root, 'etc', 'accounts'))
+        with open(os.path.join(root, 'etc', 'accounts', 'admin.pub'), 'w') as f:
+            f.write('ssh-rsa ADMINKEY admin@host\n')
+        self.gcp.account['admin_ssh_key'] = 'admin'
+        with patch.dict(os.environ, {'SKYWAYROOT': root}):
+            metadata = self._run()
+        self.assertEqual(metadata.split('\n'),
+                         ['testuser:ssh-ed25519 USERKEY testuser@skyway',
+                          'skyway-admin:ssh-rsa ADMINKEY admin@host'])
 
 
 # ---------------------------------------------------------------------------
@@ -555,12 +585,15 @@ class TestRestartNodes(GCPTestCase):
 
     def test_startup_script_is_updated_to_the_restart_walltime(self):
         """GCE reruns the startup-script on every boot; it must carry the new
-        walltime, and the update must keep the other metadata (ssh-keys)."""
+        walltime, and the update must replace the ssh-keys with the current
+        keys of the user and the admin."""
         stale_node = _make_node(state='stopped', public_ips=[])
         stale_node.extra['metadata'] = {'items': [
-            {'key': 'ssh-keys', 'value': 'testuser:ssh-rsa AAAA'},
+            {'key': 'ssh-keys', 'value': 'testuser:ssh-rsa SHARED'},
             {'key': 'startup-script', 'value': '#!/bin/bash\nshutdown -P +5\n'},
         ]}
+        self.gcp.get_ssh_keys_metadata = MagicMock(
+            return_value='testuser:ssh-ed25519 USER\nskyway-admin:ssh-rsa ADMIN')
         fresh_node = _make_node(state='running', public_ips=['9.8.7.6'])
         self.gcp.driver.list_nodes.return_value = [stale_node]
         self.gcp.driver.wait_until_running.return_value = [(fresh_node, ['9.8.7.6'])]
@@ -579,7 +612,9 @@ class TestRestartNodes(GCPTestCase):
         node_arg, metadata = self.gcp.driver.ex_set_node_metadata.call_args[0]
         self.assertIs(node_arg, stale_node)
         self.assertIn('shutdown -P +120', metadata['startup-script'])
-        self.assertEqual(metadata['ssh-keys'], 'testuser:ssh-rsa AAAA')
+        self.assertEqual(metadata['ssh-keys'],
+                         'testuser:ssh-ed25519 USER\nskyway-admin:ssh-rsa ADMIN')
+        self.assertEqual(metadata['block-project-ssh-keys'], 'TRUE')
 
 
 # ---------------------------------------------------------------------------

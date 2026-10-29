@@ -79,10 +79,17 @@ class GCP(Cloud):
         except Exception as e:
             print(f"An error occurred: {e}")
 
-        pem_file_full_path = account_path + self.account['key_name'] + '.pem'
-        self.my_ssh_private_key =  f"~/.my_gcp_ssh_key.pem"
-        cmd = f"cp {pem_file_full_path} {self.my_ssh_private_key}; chmod 600 {self.my_ssh_private_key}"
-        p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+        # Each user has their own key pair, made on first use, so that only the
+        # user (and the admin, see get_ssh_keys_metadata) can log in to their
+        # instances. A shared private key would let any user log in to the
+        # instances of the others.
+        self.my_ssh_private_key = "~/.ssh/skyway_gcp"
+        key_path = os.path.expanduser(self.my_ssh_private_key)
+        if not os.path.isfile(key_path):
+            os.makedirs(os.path.dirname(key_path), mode=0o700, exist_ok=True)
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '',
+                            '-C', f"{os.environ.get('USER', '')}@skyway",
+                            '-f', key_path], check=True)
 
         assert(self.driver != False)
 
@@ -315,6 +322,25 @@ class GCP(Cloud):
         '''
         return self.account.get('instance_service_account') or self.account['service_account']
 
+    def get_ssh_keys_metadata(self, user_name):
+        '''
+        The 'ssh-keys' metadata of an instance of user_name: the public key of
+        the user and, if 'admin_ssh_key' is in the account YAML, the admin public
+        key etc/accounts/<admin_ssh_key>.pub for the login 'skyway-admin'.
+        Only public keys are read; the admin private key stays with the admin.
+        The instances also get 'block-project-ssh-keys', so that keys in the
+        project-wide metadata cannot log in to them.
+        '''
+        cmd = f"ssh-keygen -y -f {self.my_ssh_private_key}"
+        p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+        keys = [f"{user_name}:{p.stdout.strip()}"]
+        admin_key = self.account.get('admin_ssh_key')
+        if admin_key:
+            pub_file = os.environ['SKYWAYROOT'] + '/etc/accounts/' + admin_key + '.pub'
+            with open(pub_file) as f:
+                keys.append(f"skyway-admin:{f.read().strip()}")
+        return '\n'.join(keys)
+
     def _create_tpu_node(self, node_name, node_cfg, zone, user_name, ssh_key_metadata):
         from google.cloud import tpu_v2
         node = tpu_v2.Node()
@@ -332,7 +358,7 @@ class GCP(Cloud):
         network_config.network = f"projects/{self.project_id}/global/networks/{vpc_name}"
         network_config.subnetwork = f"projects/{self.project_id}/regions/{region}/subnetworks/{subnet_name}"
         node.network_config = network_config
-        node.metadata = {'ssh-keys': ssh_key_metadata}
+        node.metadata = {'ssh-keys': ssh_key_metadata, 'block-project-ssh-keys': 'TRUE'}
         node.labels = {'user': user_name, 'node_name': node_name}
         # without a service account the TPU VM runs as the project's default
         # Compute Engine service account
@@ -362,6 +388,17 @@ class GCP(Cloud):
         name = f"{self._tpu_parent(zone)}/nodes/{node_name}"
         operation = self.tpu_client.start_node(request=tpu_v2.StartNodeRequest(name=name))
         return operation.result()
+
+    def _set_tpu_ssh_keys(self, tpu_node, ssh_key_metadata):
+        from google.cloud import tpu_v2
+        from google.protobuf import field_mask_pb2
+        metadata = dict(tpu_node.metadata)
+        metadata['ssh-keys'] = ssh_key_metadata
+        metadata['block-project-ssh-keys'] = 'TRUE'
+        node = tpu_v2.Node(name=tpu_node.name, metadata=metadata)
+        request = tpu_v2.UpdateNodeRequest(
+            node=node, update_mask=field_mask_pb2.FieldMask(paths=['metadata']))
+        return self.tpu_client.update_node(request=request).result()
 
     def _list_tpu_nodes(self):
         from google.cloud import tpu_v2
@@ -686,10 +723,7 @@ class GCP(Cloud):
             if image_id != "":
                 vm_image = image_id
 
-            cmd = f"ssh-keygen -y -f {self.my_ssh_private_key}"
-            p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
-            public_key_from_pem = p.stdout.split(' ')[1].strip()
-            user_name_pub_key = f"{user_name}:ssh-rsa {public_key_from_pem}"
+            user_name_pub_key = self.get_ssh_keys_metadata(user_name)
 
             # Hold the ledger from the budget check until this session is
             # recorded, so concurrent launches cannot all pass the check
@@ -758,6 +792,7 @@ class GCP(Cloud):
                                                             ex_automatic_restart=False,
                                                             ex_tags=tags,
                                                             ex_metadata={'ssh-keys': user_name_pub_key,
+                                                                         'block-project-ssh-keys': 'TRUE',
                                                                          'startup-script': walltime_boot_script(walltime_in_minutes)},
                                                             ex_disk_type=boot_disk_type)
                             running = self.driver.wait_until_running([created_node])
@@ -1131,13 +1166,18 @@ class GCP(Cloud):
                     # GCE reruns the startup-script on every boot, so point it at
                     # this session's walltime; otherwise the creation walltime would
                     # be armed at boot and could race the SSH shutdown below.
+                    # Also replace the ssh-keys with the current keys of the user
+                    # and the admin, which drops the keys of earlier versions
+                    # (e.g. a private key shared by all the users).
                     try:
                         items = node.extra.get('metadata', {}).get('items', [])
                         metadata = {item['key']: item['value'] for item in items}
                         metadata['startup-script'] = walltime_boot_script(walltime_in_minutes)
+                        metadata['ssh-keys'] = self.get_ssh_keys_metadata(user_name)
+                        metadata['block-project-ssh-keys'] = 'TRUE'
                         self.driver.ex_set_node_metadata(node, metadata)
                     except Exception as e:
-                        print(f"WARNING: could not update the walltime startup-script for "
+                        print(f"WARNING: could not update the startup-script and ssh-keys for "
                               f"{node.name}: {e}")
 
                     self.driver.ex_start_node(node)
@@ -1247,6 +1287,12 @@ class GCP(Cloud):
                         return
 
                     print(Fore.BLUE + f"Allocating a TPU VM ...\n", end=" ")
+                    # replace the ssh-keys with the current keys of the user and
+                    # the admin, as for the VMs
+                    try:
+                        self._set_tpu_ssh_keys(tpu_node, self.get_ssh_keys_metadata(user_name))
+                    except Exception as e:
+                        print(f"WARNING: could not update the ssh-keys for {short_name}: {e}")
                     refreshed_tpu = self._start_tpu_node(short_name, tpu_zone)
                     local_tz = datetime.now().astimezone().tzinfo
                     current_time = datetime.now(local_tz)
