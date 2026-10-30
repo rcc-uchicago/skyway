@@ -1,0 +1,237 @@
+#!/usr/bin/env python
+
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+"""
+skyway_report - Summarize the usage of several cloud accounts over a period,
+per account and per user, with the cost split into CPU-only, GPU and TPU
+instances.
+
+Usage:
+  skyway_report -a liangjiang-gcp,gagalli-gcp,lgagliardi-gcp -s 2026-08-01 -e 2026-10-30
+  skyway_report -a rcc-aws -s 2026-09-01 -e 2026-09-30
+
+The report reads the usage-history PKL of each account (honouring the
+account's usage_history_path) and never writes to it or calls a cloud API.
+
+Each session is charged to the period in proportion to how much of its
+[Start, End] falls inside [--start, --end], with --end inclusive, so a
+session that crosses a boundary is split between the periods. A running
+session is recorded at its cost projected to its walltime, so its full
+projection is counted the same way.
+
+An instance type is classified from its node type in cloud.yaml: TPU when
+it has a 'tpu-type', GPU when it has a 'gpu' count, CPU-only otherwise.
+Types missing from cloud.yaml are classified by their name (e.g. GCP
+a2-/a3-/a4-/g2-/g4- are GPU and v5p-8, v6e-4 are TPU; AWS p*/g*; Azure
+Standard_N*) and listed in a note.
+"""
+import argparse
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
+import yaml
+from tabulate import tabulate
+
+CPU, GPU, TPU = 'CPU-only', 'GPU', 'TPU'
+CATEGORIES = (CPU, GPU, TPU)
+
+# instance type names of GPU and TPU machines, for types not in cloud.yaml
+NAME_PATTERNS = {
+    'gcp':   {TPU: r'^v\d+[a-z]*-\d+$', GPU: r'^(a2|a3|a4|a4x|g2|g4)-|gpu'},
+    'aws':   {GPU: r'^(p\d|g\d)[a-z]*\.'},
+    'azure': {GPU: r'^standard_n'},
+    'oci':   {GPU: r'gpu'},
+}
+
+
+def _load_yaml(path):
+    with open(path, 'r') as f:
+        return yaml.load(f.read(), Loader=yaml.FullLoader)
+
+
+def _parse_date(text):
+    try:
+        return datetime.strptime(text, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid date '{text}', expected YYYY-MM-DD")
+
+
+def _known_types(vendor_cfg):
+    """Map instance type name -> category, from cloud.yaml node-types."""
+    types = {}
+    for cfg in (vendor_cfg or {}).get('node-types', {}).values():
+        if cfg.get('tpu-type'):
+            category = TPU
+        elif int(cfg.get('gpu', 0) or 0) > 0:
+            category = GPU
+        else:
+            category = CPU
+        for key in ('name', 'tpu-type'):
+            if cfg.get(key):
+                types[str(cfg[key])] = category
+    return types
+
+
+def _classify_by_name(itype, vendor):
+    for category, pattern in NAME_PATTERNS.get(vendor, {}).items():
+        if re.search(pattern, itype.lower()):
+            return category
+    return CPU
+
+
+def _classify(itype, vendor, known, unknown):
+    if itype in known:
+        return known[itype]
+    unknown.add(itype)
+    return _classify_by_name(itype, vendor)
+
+
+def load_account(account_name, skywayroot):
+    """Return (vendor, ledger DataFrame, PKL path) for account_name."""
+    account_path = os.path.join(skywayroot, 'etc', 'accounts')
+    cfg_file = os.path.join(account_path, f"{account_name}.yaml")
+    if not os.path.isfile(cfg_file):
+        raise FileNotFoundError(f"{cfg_file} not found")
+    cfg = _load_yaml(cfg_file)
+    vendor = cfg.get('cloud', '')
+    hist_dir = (cfg.get('account') or {}).get('usage_history_path') or account_path
+    pkl = os.path.join(hist_dir, f"usage-{account_name}.pkl")
+    if not os.path.isfile(pkl):
+        raise FileNotFoundError(f"usage history {pkl} not found")
+    return vendor, pd.read_pickle(pkl), pkl
+
+
+def period_rows(df, start, end):
+    """
+    Return the ledger rows that overlap [start, end), each with the part of
+    its cost and hours that falls inside the period.
+    """
+    df = df.copy()
+    df['_start'] = pd.to_datetime(df['Start'], format='mixed', utc=True, errors='coerce')
+    df['_end'] = pd.to_datetime(df['End'], format='mixed', utc=True, errors='coerce')
+    df['Cost'] = pd.to_numeric(df['Cost'], errors='coerce').fillna(0.0)
+    # placeholder rows written when a user is added ('--', 00:00:00)
+    df = df[df['InstanceType'].astype(str) != '--']
+
+    bad = df['_start'].isna() | df['_end'].isna()
+    skipped = df[bad & (df['Cost'] != 0)]
+    df = df[~bad]
+
+    lo = df['_start'].clip(lower=start)
+    hi = df['_end'].clip(upper=end)
+    overlap_h = (hi - lo).dt.total_seconds().clip(lower=0) / 3600.0
+    span_h = (df['_end'] - df['_start']).dt.total_seconds() / 3600.0
+
+    # a zero-length session counts in the period it starts in
+    instant = span_h <= 0
+    in_period = (df['_start'] >= start) & (df['_start'] < end)
+    frac = (overlap_h / span_h.where(~instant, 1.0)).where(~instant, in_period.astype(float))
+
+    df['PeriodCost'] = df['Cost'] * frac
+    df['PeriodHours'] = overlap_h
+    df = df[frac > 0]
+    return df, skipped
+
+
+def _sums(rows):
+    """[(cost, hours)] per category, in CATEGORIES order."""
+    out = []
+    for category in CATEGORIES:
+        r = rows[rows['Category'] == category]
+        out.append((r['PeriodCost'].sum(), r['PeriodHours'].sum()))
+    return out
+
+
+def _fmt(sums):
+    cells = [f"${cost:,.2f} ({hours:,.1f} h)" for cost, hours in sums]
+    return cells + [f"${sum(cost for cost, _ in sums):,.2f}"]
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Usage summary of cloud accounts over a period, per account and per user, "
+                    "split into CPU-only, GPU and TPU instances")
+    parser.add_argument('-a', '-A', '--accounts', dest='accounts', required=True,
+                        help="Comma-separated account names, e.g. liangjiang-gcp,gagalli-gcp")
+    parser.add_argument('-s', '--start', dest='start', type=_parse_date, required=True,
+                        help="First day of the period, YYYY-MM-DD (UTC)")
+    parser.add_argument('-e', '--end', dest='end', type=_parse_date, default=None,
+                        help="Last day of the period, inclusive, YYYY-MM-DD (UTC; default: today)")
+    args = parser.parse_args()
+
+    skywayroot = os.environ.get('SKYWAYROOT', '')
+    if skywayroot == '':
+        raise SystemExit("SKYWAYROOT is not defined.")
+
+    start = args.start
+    end_day = args.end or datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    end = end_day + timedelta(days=1)
+    if end <= start:
+        raise SystemExit("--end must not be before --start.")
+
+    cloud_cfg = _load_yaml(os.path.join(skywayroot, 'etc', 'cloud.yaml'))
+    accounts = [a.strip() for a in args.accounts.split(',') if a.strip()]
+
+    summary, by_user, notes = [], [], []
+    all_rows = []
+    failed = False
+
+    for account_name in accounts:
+        try:
+            vendor, df, _ = load_account(account_name, skywayroot)
+        except Exception as e:
+            print(f"WARNING: skipping {account_name}: {e}", file=sys.stderr)
+            failed = True
+            continue
+
+        known = _known_types(cloud_cfg.get(vendor))
+        unknown = set()
+        rows, skipped = period_rows(df, start, end)
+        rows['Category'] = [_classify(str(t), vendor, known, unknown) for t in rows['InstanceType']]
+        all_rows.append(rows)
+
+        summary.append([account_name] + _fmt(_sums(rows)))
+
+        users = rows.groupby('User')['PeriodCost'].sum().sort_values(ascending=False).index
+        for uname in users:
+            by_user.append([account_name, uname] + _fmt(_sums(rows[rows['User'] == uname])))
+
+        used_unknown = sorted(t for t in unknown if t in set(rows['InstanceType'].astype(str)))
+        if used_unknown:
+            notes.append(f"{account_name}: not in cloud.yaml, classified by name: " +
+                         ", ".join(f"{t} ({_classify_by_name(t, vendor)})" for t in used_unknown))
+        if not skipped.empty:
+            notes.append(f"{account_name}: {len(skipped)} row(s) with an unreadable Start/End "
+                         f"left out (${skipped['Cost'].sum():.2f} in total)")
+
+    if not summary:
+        raise SystemExit("No account could be reported.")
+
+    headers = list(CATEGORIES) + ['Total']
+    print(f"Usage from {start:%Y-%m-%d} to {end_day:%Y-%m-%d} (UTC, inclusive)\n")
+    if len(summary) > 1:
+        summary.append(['TOTAL'] + _fmt(_sums(pd.concat(all_rows))))
+    print(tabulate(summary, headers=['Account'] + headers, disable_numparse=True,
+                   colalign=('left',) + ('right',) * 4))
+
+    print("")
+    print(tabulate(by_user, headers=['Account', 'User'] + headers, disable_numparse=True,
+                   colalign=('left', 'left') + ('right',) * 4))
+
+    print("\nNOTE:")
+    print("  + Each cell is cost (instance-hours). A session that crosses the period")
+    print("    boundary is charged in proportion to its time inside the period.")
+    print("  + Running sessions are counted at their cost projected to the walltime.")
+    print("  + TPU types have a 'tpu-type' in cloud.yaml, GPU types a 'gpu' count.")
+    for n in notes:
+        print(f"  + {n}")
+
+    return 2 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
