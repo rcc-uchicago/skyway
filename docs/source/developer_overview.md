@@ -177,10 +177,12 @@ Grant the following roles in the IAM page of the project (IAM & Admin > IAM > Gr
 | `skyway-sa` | TPU Admin | List and launch TPU nodes. Skyway always lists the TPU nodes, so this role (or TPU Viewer, if no TPUs are launched) is needed even for projects without TPUs |
 | `skyway-sa` | Service Account User | Launch instances that run as `instance_service_account` |
 | `instance_service_account` | Storage Object User | Read and write the buckets mounted with `gcsfuse` (e.g. in `post_boot_script`) |
+| `instance_service_account` | Compute Viewer | List instances from inside an instance (read-only), avoiding `compute.instances.list` permission errors |
+| `instance_service_account` | TPU Viewer | List TPU nodes from inside an instance (read-only) |
 
 Granting Service Account User at the project level lets `skyway-sa` attach any service account of the project to an instance. To limit it to `instance_service_account`, grant the role in the Permissions tab of that account instead (IAM & Admin > Service Accounts).
 
-Do not give `instance_service_account` any other role, in particular Compute Instance Admin, Compute Engine Service Agent, Service Account User, TPU Admin, Editor or Owner, since any of them lets users launch instances from inside an instance. The role Compute Engine Service Agent belongs to the Google-managed account `service-<project-number>@compute-system.iam.gserviceaccount.com`, which already has it; leave that account unchanged.
+Compute Viewer and TPU Viewer are read-only. Do not give `instance_service_account` any other role, in particular Compute Instance Admin, Compute Engine Service Agent, Service Account User, TPU Admin, Editor or Owner, since any of them lets users launch instances from inside an instance. The role Compute Engine Service Agent belongs to the Google-managed account `service-<project-number>@compute-system.iam.gserviceaccount.com`, which already has it; leave that account unchanged.
 
 Stopped instances keep the service account they were created with. To switch an existing instance to `instance_service_account`, run `gcloud compute instances set-service-account` while it is stopped.
 
