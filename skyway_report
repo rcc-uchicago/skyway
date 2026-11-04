@@ -197,6 +197,43 @@ def share_table(rows):
     return table
 
 
+def _month_bounds(start, end):
+    """[(month start, month end)] of the calendar months that overlap [start, end),
+    each clipped to the period."""
+    out = []
+    m = start.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    while m < end:
+        nxt = m.replace(year=m.year + 1, month=1) if m.month == 12 else m.replace(month=m.month + 1)
+        out.append((max(m, start), min(nxt, end)))
+        m = nxt
+    return out
+
+
+def monthly_sums(rows, start, end):
+    """
+    [(label, [(cost, hours)] per category)] for each calendar month in the
+    period. A session is split between the months it spans in proportion to
+    its time in each, the same way it is split at the period boundary, so the
+    months add up to the period totals. A month cut by --start or --end is
+    labeled with the days it covers.
+    """
+    span_h = (rows['_end'] - rows['_start']).dt.total_seconds() / 3600.0
+    instant = span_h <= 0
+    out = []
+    for lo_b, hi_b in _month_bounds(start, end):
+        lo = rows['_start'].clip(lower=lo_b)
+        hi = rows['_end'].clip(upper=hi_b)
+        overlap_h = (hi - lo).dt.total_seconds().clip(lower=0) / 3600.0
+        in_month = (rows['_start'] >= lo_b) & (rows['_start'] < hi_b)
+        frac = (overlap_h / span_h.where(~instant, 1.0)).where(~instant, in_month.astype(float))
+        m = rows.assign(PeriodCost=rows['Cost'] * frac, PeriodHours=overlap_h)
+        label = f"{lo_b:%Y-%m}"
+        if lo_b.day != 1 or hi_b.day != 1:
+            label += f" ({lo_b.day}-{(hi_b - timedelta(days=1)).day})"
+        out.append((label, _sums(m)))
+    return out
+
+
 def _types_used(rows, max_types=4):
     """'type (hours)' of the instance types in rows, most hours first."""
     hours = rows.groupby('InstanceType')['PeriodHours'].sum().sort_values(ascending=False)
@@ -319,6 +356,18 @@ def pie(title, slices, unit):
             'slices': [(label, value, slot) for label, value, slot in slices if value > 0]}
 
 
+def columns(title, months, index, unit):
+    """
+    A stacked column chart, one column per month split by instance class:
+    months is monthly_sums() output and index picks cost (0) or hours (1).
+    Classes with no value in any month are left out of the stack and legend.
+    """
+    used = [i for i, _ in enumerate(CATEGORIES) if any(s[i][index] > 0 for _, s in months)]
+    return {'kind': 'columns', 'title': title, 'unit': unit,
+            'series': [(CATEGORIES[i], CLASS_SLOT[CATEGORIES[i]]) for i in used],
+            'columns': [(label, [s[i][index] for i in used]) for label, s in months]}
+
+
 def entity_slots(values):
     """{label: slot} for the largest MAX_SLICES labels of a {label: value} map
     (all of them when one more would fit), so a label keeps its color in
@@ -348,6 +397,7 @@ def build_report(rows, summary, by_user, start, end, end_day, top):
     user_hours = rows.groupby('User')['PeriodHours'].sum().to_dict()
     user_cost = rows.groupby('User')['PeriodCost'].sum().to_dict()
     user_slots = entity_slots(user_hours)
+    months = monthly_sums(rows, start, end)
 
     account_charts = []
     if len(accounts) > 1:
@@ -367,6 +417,11 @@ def build_report(rows, summary, by_user, start, end, end_day, top):
                 charts=account_charts, label="Usage by account"),
         section(None, ['Account', 'User'] + headers, by_user, ('left', 'left') + ('right',) * 4,
                 label="Usage by account and user"),
+        section(f"Monthly usage by instance class ({scope})", ['Month'] + headers,
+                [[label] + _fmt(sums) for label, sums in months] + [['Total'] + _fmt(_sums(rows))],
+                ('left',) + ('right',) * 4,
+                charts=[columns("Cost by month", months, 0, '$'),
+                        columns("Instance-hours by month", months, 1, 'h')]),
         section(f"Share of instance-hours and cost by instance class ({scope})",
                 ['Class', 'Hours', '% Hours', 'Cost', '% Cost'], share_table(rows),
                 ('left',) + ('right',) * 4,
@@ -442,7 +497,8 @@ def allocation_rows(budgets, ledgers, rows):
 
 
 def allocation_section(alloc):
-    order = sorted(alloc, key=lambda a: (-(a[4] if a[4] is not None else float('inf')), a[0]))
+    # by account, then the heaviest recorded usage first within each account
+    order = sorted(alloc, key=lambda a: (a[0], -a[3], a[1]))
     table = []
     for account, uname, budget, cost, used, period_cost in order:
         if used is None:
@@ -677,6 +733,34 @@ def render_text(heading, sections, notes):
     return "\n".join(out) + "\n"
 
 
+BAR_GLYPHS = ('\u2588', '\u2592', '\u2591')   # full, medium, light shade per stacked series
+BAR_WIDTH = 40
+
+
+def _text_columns(chart):
+    """A stacked column chart drawn as horizontal text bars in a fenced code
+    block, one row per month, so it shows in any markdown viewer."""
+    if not chart['series']:
+        return []
+    unit = chart['unit']
+    totals = [sum(v) for _, v in chart['columns']]
+    peak = max(totals) or 1.0
+    pad = max(len(label) for label, _ in chart['columns'])
+    legend = "   ".join(f"{BAR_GLYPHS[i]} {name}" for i, (name, _) in enumerate(chart['series']))
+    lines = [f"**{chart['title']}**", "", "```", legend, ""]
+    for (label, values), total in zip(chart['columns'], totals):
+        # round the running sum so the segments add up to the bar length
+        bar, cum, drawn = "", 0.0, 0
+        for i, v in enumerate(values):
+            cum += v
+            end = round(BAR_WIDTH * cum / peak)
+            bar += BAR_GLYPHS[i] * (end - drawn)
+            drawn = end
+        lines.append(f"{label:<{pad}} | {bar:<{BAR_WIDTH}} {_fmt_value(total, unit)}")
+    lines.append("```")
+    return lines
+
+
 def render_markdown(heading, sections, notes):
     out = ["# Skyway usage report", "", f"**{heading}**", ""]
     for s in sections:
@@ -692,6 +776,9 @@ def render_markdown(heading, sections, notes):
                         f"   - *Action:* {action}", ""]
         else:
             out += [s['message'] if s['message'] else _table(s, 'github'), ""]
+            for chart in s['charts']:
+                if chart.get('kind') == 'columns':
+                    out += _text_columns(chart) + [""]
     out += ["## Notes", ""] + [f"- {' '.join(_lines(n))}" for n in notes]
     return "\n".join(out) + "\n"
 
@@ -733,8 +820,124 @@ def _svg_pie(chart):
             + "".join(parts) + '</svg>')
 
 
+def _compact(value, unit):
+    """A short axis/cap label: in full under 10,000, else 12.3K / 1.2M."""
+    if abs(value) >= 1e6:
+        text = f"{value / 1e6:.1f}".rstrip('0').rstrip('.') + 'M'
+    elif abs(value) >= 1e4:
+        text = f"{value / 1e3:.1f}".rstrip('0').rstrip('.') + 'K'
+    else:
+        text = f"{value:,.0f}"
+    return f"${text}" if unit == '$' else text
+
+
+def _nice_ticks(top, count=4):
+    """Round tick values from 0 to at least top."""
+    if top <= 0:
+        return [0, 1]
+    raw = top / count
+    mag = 10 ** math.floor(math.log10(raw))
+    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+    return [step * i for i in range(int(math.ceil(top / step - 1e-9)) + 1)]
+
+
+def _rounded_top(x, y, w, h, r=4):
+    """A rect path with its top corners rounded and its base square."""
+    r = min(r, w / 2, h)
+    return (f'M{x:.1f},{y + h:.1f} V{y + r:.1f} Q{x:.1f},{y:.1f} {x + r:.1f},{y:.1f} '
+            f'H{x + w - r:.1f} Q{x + w:.1f},{y:.1f} {x + w:.1f},{y + r:.1f} V{y + h:.1f} Z')
+
+
+def _svg_columns(chart):
+    """
+    Stacked columns on one baseline: 24px wide, a 2px surface gap between the
+    segments, a 4px rounded top, the column total on its cap, round y ticks
+    on recessive gridlines, a tooltip per segment and one per month band.
+    """
+    esc = html.escape
+    unit = chart['unit']
+    cols = chart['columns']
+    band, bar, gap = 64, 24, 2
+    left, right, top_m, bottom = 52, 8, 22, 40
+    plot_h = 200
+    totals = [sum(v) for _, v in cols]
+    ticks = _nice_ticks(max(totals) if totals else 0)
+    ymax = ticks[-1]
+    width = left + band * len(cols) + right
+    height = top_m + plot_h + bottom
+
+    def y(v):
+        return top_m + plot_h * (1 - v / ymax)
+
+    parts = []
+    for t in ticks:
+        parts.append(f'<line class="grid" x1="{left}" x2="{width - right}" '
+                     f'y1="{y(t):.1f}" y2="{y(t):.1f}"/>'
+                     f'<text class="tick" x="{left - 8}" y="{y(t):.1f}">{_compact(t, unit)}</text>')
+
+    for k, ((label, values), total) in enumerate(zip(cols, totals)):
+        bx = left + band * k
+        x = bx + (band - bar) / 2
+        tip = f"{label}: {_fmt_value(total, unit)} total" + "".join(
+            f"\n{name}: {_fmt_value(v, unit)}"
+            for (name, _), v in zip(chart['series'], values) if v > 0)
+        # the month band is the hit target, drawn under the segments
+        parts.append(f'<g><title>{esc(tip)}</title><rect class="hit" x="{bx}" y="{top_m}" '
+                     f'width="{band}" height="{plot_h}"/></g>')
+        drawn = [(name, slot, v) for (name, slot), v in zip(chart['series'], values) if v > 0]
+        base = 0.0
+        for j, (name, slot, v) in enumerate(drawn):
+            y0, y1 = y(base), y(base + v)          # y0 is the lower edge
+            base += v
+            last = j == len(drawn) - 1
+            h = (y0 - y1) - (0 if last else gap)
+            if h < 0.5:
+                continue
+            share = f" ({100 * v / total:.1f}%)" if total else ""
+            seg_tip = f"{label} {name}: {_fmt_value(v, unit)}{share}"
+            top_y = y0 - h if not last else y1
+            shape = (f'<path class="bar s{slot + 1}" d="{_rounded_top(x, top_y, bar, h)}"/>'
+                     if last else
+                     f'<rect class="bar s{slot + 1}" x="{x:.1f}" y="{top_y:.1f}" '
+                     f'width="{bar}" height="{h:.1f}"/>')
+            parts.append(f'<g><title>{esc(seg_tip)}</title>{shape}</g>')
+        if total > 0:
+            parts.append(f'<text class="cap" x="{bx + band / 2:.1f}" y="{y(total) - 6:.1f}">'
+                         f'{_compact(total, unit)}</text>')
+        month, _, days = label.partition(' ')
+        parts.append(f'<text class="month" x="{bx + band / 2:.1f}" y="{top_m + plot_h + 16}">'
+                     f'{esc(month)}</text>')
+        if days:
+            parts.append(f'<text class="month muted-t" x="{bx + band / 2:.1f}" '
+                         f'y="{top_m + plot_h + 30}">{esc(days)}</text>')
+
+    parts.append(f'<line class="baseline" x1="{left}" x2="{width - right}" '
+                 f'y1="{y(0):.1f}" y2="{y(0):.1f}"/>')
+    return (f'<svg class="cols" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+            f'role="img" aria-label="{esc(chart["title"])}">' + "".join(parts) + '</svg>')
+
+
+def _html_columns(chart):
+    esc = html.escape
+    if not chart['series']:
+        return (f'<figure class="chart"><figcaption>{esc(chart["title"])}</figcaption>'
+                f'<p class="muted">Nothing to show.</p></figure>')
+    sums = [sum(v[i] for _, v in chart['columns']) for i in range(len(chart['series']))]
+    total = sum(sums)
+    legend = "".join(
+        f'<li><span class="swatch s{slot + 1}"></span>'
+        f'<span class="name">{esc(name)}</span>'
+        f'<span class="val">{_fmt_value(s, chart["unit"])}</span>'
+        f'<span class="pct">{_pct(s, total)}</span></li>'
+        for (name, slot), s in zip(chart['series'], sums))
+    return (f'<figure class="chart wide"><figcaption>{esc(chart["title"])}</figcaption>'
+            f'{_svg_columns(chart)}<ul class="legend">{legend}</ul></figure>')
+
+
 def _html_chart(chart):
     esc = html.escape
+    if chart.get('kind') == 'columns':
+        return _html_columns(chart)
     if not chart['slices']:
         return (f'<figure class="chart"><figcaption>{esc(chart["title"])}</figcaption>'
                 f'<p class="muted">Nothing to show.</p></figure>')
@@ -799,6 +1002,17 @@ h2 { font-size: 16px; margin: 32px 0 12px; }
 .chart svg { width: 200px; height: 200px; display: block; }
 .slice { stroke: var(--surface-1); stroke-width: 2px; stroke-linejoin: round; }
 .slice:hover { opacity: 0.85; }
+.chart.wide { width: auto; max-width: 100%%; }
+.chart svg.cols { width: auto; height: auto; max-width: 100%%; overflow: visible; }
+.chart.wide .legend { max-width: 360px; }
+.cols .grid { stroke: var(--grid); stroke-width: 1px; }
+.cols .baseline { stroke: var(--muted); stroke-width: 1px; }
+.cols .tick { font-size: 11px; fill: var(--muted); text-anchor: end; dominant-baseline: central; }
+.cols .month { font-size: 11px; fill: var(--text-secondary); text-anchor: middle; }
+.cols .muted-t { fill: var(--muted); }
+.cols .cap { font-size: 11px; font-weight: 600; fill: var(--text-primary); text-anchor: middle; }
+.cols .hit { fill: transparent; }
+.cols .bar:hover { opacity: 0.85; }
 .on-slice { font-size: 11px; font-weight: 600; text-anchor: middle;
   dominant-baseline: central; pointer-events: none; }
 .ink-light { fill: #ffffff; } .ink-dark { fill: #0b0b0b; }
