@@ -99,9 +99,20 @@ deployment protects the credentials and the ledger.
 
 ## Code issues found while writing the paper
 
-These affect claims in the paper; none has been changed yet.
+These affect claims in the paper. Status checked against `v2.2` at `00240de` on 2026-11-05.
 
-- [ ] **Double counting of running sessions.** The usage sum (`get_cost_and_usage_from_db`) includes the
+- [ ] **`skyway_watchdog` still double counts running sessions (new, blocks the "counted once" claim).**
+      `4cb7559` fixed `get_running_cost`, but the watchdog (lines ~183-202) adds its own live cost of
+      every running instance to `get_cost_and_usage_from_db`, which already holds the projection of
+      those sessions. It can warn or terminate a user while budget remains. Fix: use `get_spending`.
+- [ ] **Lock covers launches and restarts only.** Stops and terminations, Azure and Slurm write the PKL
+      without it, and so do the IBM, Lambda and OpenStack classes. The paper states this.
+- [ ] **New backends and the advisor are not connected.** The root commands do not dispatch to `IBM`,
+      `LAMBDALABS` or `OPENSTACK`, and these lack `check_active` and the lock. The AI advisor
+      (`--suggest`, `--ai`) exists only in the stale `bin/` copies from 2026-09-01, which the root
+      `skyway_batch` and `skyway_advisor` do not use. The paper calls both experimental or prototype.
+
+- [x] **Double counting of running sessions** (fixed in `4cb7559`, except the watchdog, see above). The usage sum (`get_cost_and_usage_from_db`) includes the
       open row written at launch with the full-walltime projection; `skyway_watchdog` (lines ~180-199)
       and `create_nodes` (e.g. `skyway/cloud/aws.py:181`) then add the live cost of the same instance.
       Users can be warned, refused or terminated while budget remains.
@@ -117,9 +128,9 @@ These affect claims in the paper; none has been changed yet.
       `skyway/cloud/aws.py:220`). So the `SkywayStopTime` tag written by `skyway_batch` before shutdown
       most likely fails silently, and `--reconcile` cannot use it. Also blocks an AWS Braket/Bedrock
       example.
-- [ ] **No file lock on the usage history** (concern 4).
-- [ ] **Shared SSH key per account** (concern 3).
-- [ ] **GCP nodes run as Skyway's own service account** with the `cloud-platform` scope
+- [x] **No file lock on the usage history** (concern 4): done for launches and restarts on GCP, AWS, OCI.
+- [x] **Shared SSH key per account** (concern 3): per-user keys on GCP (`8098d77`); other vendors still share one.
+- [x] **GCP nodes run as Skyway's own service account** (`instance_service_account`, `9e8f601`; optional) with the `cloud-platform` scope
       (`skyway/cloud/gcp.py:649`, `:714`): root on a node can get a token from the metadata server and
       act as Skyway (e.g. create instances). Fix: an optional `node_service_account` in the account file,
       with only the roles needed on the nodes. The paper (Security model, Table "Threats") states this.
@@ -205,6 +216,15 @@ Next:
 6. Convert to the ACM two-column template once the PEARC27 CFP is out, and trim to the page limit.
 7. Code (separate session): double counting, file lock, per-user SSH keys, node service account,
    `sudo` service user.
+
+## Update (2026-11-05)
+
+The paper now describes release 2.2 (code at `00240de`) and has a "Production usage" section from
+`report-2026-11-04.html`, with the PI account and user sections left out. Next-steps items 3 (partly) and
+7 (except the `sudo` service user) are done. Still open for the evaluation: the comparison with the GCP
+billing data, and how the numbers below reconcile:
+- The report covers 5 accounts; the paper says 6 groups.
+- The ledger shows no usage before 2026-02, and 90.5% of the cost is in 2026-10.
 
 ## Suggested plan
 
