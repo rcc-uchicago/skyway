@@ -97,7 +97,7 @@
 }
 
 
-\title{Skyway 2.0: A flexible platform for cloud computing access and management}
+\title{Skyway 2.0: A flexible platform for seamlessly bursting workloads to commercial cloud}
 \author{Trung Dac Nguyen}
 \author{Hakizumwami Birali Runesha\corref{author}}
 \address{Research Computing Center, University of Chicago, Chicago, IL 60637, USA}
@@ -569,6 +569,23 @@ The recorded usage amounts to 2,925 sessions, 44,775 instance-hours and \$150,98
 \end{figure}
 
 Figure \ref{fig:usage_class} splits the usage by instance class. GPU instances account for 38.4\% of the instance-hours and 53.4\% of the cost, at \$4.69 per instance-hour against \$2.55 for CPU-only instances, or \$3.37 overall. CPU-only instances are nonetheless close to half of the cost, as they include many-core and large-memory node types, so the demand for cloud resources in this period is not limited to GPUs. The GPU cost is concentrated in the largest instances: the node type \texttt{a2-megagpu-16g}, with 16 NVIDIA A100 GPUs, costs \$42,272, which is 52.4\% of the GPU cost and 28.0\% of the total. The usage history records time rather than utilization, so it does not show whether these GPUs were kept busy.
+
+\begin{table}[ht!]
+  \centering
+  \small
+  \caption{Node types used in the period, sorted by instance-hours within each class, with the vCPUs, memory and GPUs per node. A session is counted in the period in which it started.}
+  \label{tab:usage_types}
+  \begin{tabular}{@{}l r r l r r r@{}}
+    \toprule
+    Node type & vCPUs & Memory (GB) & GPUs & Sessions & Instance-hours & Cost \\
+    \midrule
+    \csname @@input\endcsname usage-types.tex % primitive input, so that \multicolumn can start a row
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table \ref{tab:usage_types} lists the 31 node types used in the period, 18 CPU-only and 13 GPU. The CPU-only types range from 1 vCPU (\texttt{n1-standard-1}) to 192 vCPUs and 1,488 GB of memory (\texttt{h4d-highmem-192}), and the GPU types from a single NVIDIA L4 to 16 NVIDIA A100 (\texttt{a2-megagpu-16g}) and 8 NVIDIA H100 (\texttt{a3-highgpu-8g}) per node. Three machine families hold most of the instance-hours: the compute-optimized C2 and C2D types (33.5\%), the L4 nodes of the G2 family (30.6\%) and the N2D types (18.8\%). The A100 nodes of the A2 family hold only 7.8\% of the instance-hours but 36.8\% of the cost, and \texttt{a2-megagpu-16g} alone is 28.0\% of the total cost. A single user ran 26 node types, and several users moved between CPU-only and GPU nodes within the period, choosing for each job the node type that matches it. % TODO: compare with the node configurations of the Midway3 partitions
+An on-prem cluster offers a few node configurations, fixed at procurement, so this range of node types, and the latest GPUs in particular, is what these groups gain from the cloud.
 
 \begin{figure}[ht!]
   \centering
