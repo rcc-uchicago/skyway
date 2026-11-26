@@ -18,6 +18,7 @@ Two thresholds, as fractions of each user's budget:
 
   --confirm      ask y/n before acting on each instance (needs a terminal;
                  without one, nothing is stopped and the instances are listed)
+  --user U       check only the named user(s); others are not even read
   --instance N   act only on the named instance(s)
   --dry-run      report only
 
@@ -194,7 +195,7 @@ def _as_fraction(raw, default):
 
 def check_account(account_name, vendor_name, warn_threshold=None,
                   stop_threshold=None, terminate=False, confirm=False,
-                  only_instances=None, dry_run=False, logger=None):
+                  only_instances=None, only_users=None, dry_run=False, logger=None):
     if logger is None:
         logger = logging.getLogger(__name__)
 
@@ -212,10 +213,16 @@ def check_account(account_name, vendor_name, warn_threshold=None,
     logger.info(f"{account_name}: warn at {warn_threshold*100:.1f}%, "
                 f"{action} at {stop_threshold*100:.1f}% of each user's budget")
 
+    for name in (only_users or []):
+        if name not in account.users:
+            logger.warning(f"{account_name}: --user {name} is not a user of this account")
+
     # Collect all running instances grouped by user
     user_instances = {}  # user_name -> [(instance, name, id, type, launch_time)]
     for instance, name, iid, itype, launch_time in _iter_running(account, vendor_name):
         user_name = account.get_instance_user_name(instance)
+        if only_users and user_name not in only_users:
+            continue
         if not user_name or user_name not in account.users:
             logger.warning(f"{name} ({iid}): unknown user '{user_name}', skipping")
             continue
@@ -245,7 +252,7 @@ def check_account(account_name, vendor_name, warn_threshold=None,
 
         summary = (f"{frac*100:.1f}% spent (${spent:.2f} of ${budget:.2f}; "
                    f"${reserved:.2f} reserved; ${budget*stop_threshold - spent:.2f} "
-                   f"before the {stop_threshold*100:.0f}% {action} threshold)")
+                   f"before the {stop_threshold*100:g}% {action} threshold)")
         logger.info(f"{account_name}/{user_name}: {summary}")
 
         if frac < warn_threshold:
@@ -348,6 +355,8 @@ if __name__ == '__main__':
                         help="Terminate (delete) instances instead of stopping them")
     parser.add_argument('--confirm', dest='confirm', action='store_true', default=False,
                         help="Ask y/n before acting on each instance")
+    parser.add_argument('--user', dest='users', action='append', default=None,
+                        help="Check only this user (repeatable)")
     parser.add_argument('--instance', dest='instances', action='append', default=None,
                         help="Act only on this instance name or ID (repeatable)")
     parser.add_argument('--dry-run', dest='dry_run', action='store_true', default=False,
@@ -385,6 +394,7 @@ if __name__ == '__main__':
                 terminate=args.terminate,
                 confirm=args.confirm,
                 only_instances=args.instances,
+                only_users=args.users,
                 dry_run=args.dry_run,
                 logger=logger,
             )

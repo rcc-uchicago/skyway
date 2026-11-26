@@ -164,6 +164,23 @@ class WatchdogTest(unittest.TestCase):
         self.assertTrue(c.stopped)
         self.assertAlmostEqual(float(df.loc[df['InstanceID'] == 'c', 'Cost'].iloc[0]), 2.0, places=1)
 
+    def test_user_filter_skips_other_users(self):
+        self.run_watchdog(stop_threshold=0.85, only_users=['bob'])
+        self.assertFalse(self.a.stopped or self.b.stopped)
+
+    def test_user_filter_acts_on_named_user(self):
+        self.run_watchdog(stop_threshold=0.85, only_users=['alice'])
+        self.assertTrue(self.a.stopped and self.b.stopped)
+
+    def test_unknown_user_is_reported(self):
+        with self.assertLogs('test', level='WARNING') as logs:
+            self.run_watchdog(stop_threshold=0.98, only_users=['alcie'])
+        self.assertTrue(any('--user alcie is not a user' in m for m in logs.output))
+
+    def test_fractional_percent_threshold(self):
+        self.assertAlmostEqual(watchdog._as_fraction(98.5, 1.0), 0.985)
+        self.assertAlmostEqual(watchdog._as_fraction(0.985, 1.0), 0.985)
+
     def test_threshold_as_percentage(self):
         self.assertAlmostEqual(watchdog._as_fraction(98, 1.0), 0.98)
         self.assertAlmostEqual(watchdog._as_fraction('0.98', 1.0), 0.98)
