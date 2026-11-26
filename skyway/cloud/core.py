@@ -6,6 +6,9 @@
 import fcntl
 import os
 import pwd
+import signal
+import socket
+import struct
 from datetime import datetime, timezone
 import pandas as pd
 import yaml
@@ -76,6 +79,58 @@ def is_projected_cost(cost, unit_price, epsilon=0.01):
 USAGE_COLUMNS = ['User', 'InstanceID', 'InstanceType', 'Start', 'End', 'Cost', 'Balance']
 
 
+def _lock_holder_pid(f):
+    """
+    PID of the process holding a lock on f that conflicts with an exclusive
+    lock, or None. Uses F_GETLK, which only asks and never takes the lock.
+    """
+    # struct flock: short l_type, short l_whence, off_t l_start, off_t l_len, pid_t l_pid
+    fmt = 'hhqqi'
+    try:
+        query = struct.pack(fmt, fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+        l_type, _, _, _, pid = struct.unpack(fmt, fcntl.fcntl(f, fcntl.F_GETLK, query))
+    except (OSError, struct.error):
+        return None
+    if l_type == fcntl.F_UNLCK or pid <= 0:
+        return None
+    return pid
+
+
+def describe_lock_holder(pid, proc='/proc'):
+    """
+    One line saying who holds the ledger lock, plus a hint if that process
+    is stopped. The PID comes from the file system: on GPFS the holder may be
+    on another login node, where the same PID means nothing here, so a local
+    process only counts as the holder if it is a Skyway command.
+    """
+    host = socket.gethostname().split('.')[0]
+    base = os.path.join(proc, str(pid))
+    try:
+        with open(os.path.join(base, 'cmdline'), 'rb') as fh:
+            argv = [a.decode(errors='replace') for a in fh.read().split(b'\0') if a]
+        with open(os.path.join(base, 'stat')) as fh:
+            state = fh.read().rsplit(')', 1)[1].split()[0]
+        uid = os.stat(base).st_uid
+    except (OSError, IndexError):
+        argv = []
+    skyway_args = [i for i, a in enumerate(argv) if os.path.basename(a).startswith('skyway_')]
+    if not skyway_args:
+        return ("The lock is held by PID %d, which is not on %s "
+                "(probably another login node)." % (pid, host)), False
+    try:
+        user = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        user = str(uid)
+    i = skyway_args[0]
+    command = ' '.join([os.path.basename(argv[i])] + argv[i+1:])
+    line = "The lock is held by %s, PID %d on %s: %s" % (user, pid, host, command)
+    stopped = state in ('T', 't')
+    if stopped:
+        line += ("\nThat process is stopped (suspended with Ctrl-Z?) and keeps the lock "
+                 "until it ends. Its owner can end it with: kill -9 %d" % pid)
+    return line, stopped
+
+
 class UsageLedger():
     """
     Exclusive lock on an account's usage-history PKL.
@@ -94,11 +149,34 @@ class UsageLedger():
     the process closes *any* descriptor on the file, so while it is held the
     PKL must be read and written through read() and write() only, never with
     pd.read_pickle(path) or df.to_pickle(path).
+
+    A process suspended with Ctrl-Z does not exit, so it would keep the lock
+    and block every launch on the account. Ctrl-Z (SIGTSTP) is therefore
+    ignored from the moment acquire() starts until release(); Ctrl-C still
+    works. SIGSTOP cannot be ignored, but users do not send it by accident.
     """
+
+    _NOT_SAVED = object()
 
     def __init__(self, path):
         self.path = path
         self._f = None
+        self._saved_tstp = self._NOT_SAVED
+
+    def _ignore_ctrl_z(self):
+        try:
+            self._saved_tstp = signal.signal(signal.SIGTSTP, signal.SIG_IGN)
+        except ValueError:
+            # not the main thread; signal handlers can only be set there
+            self._saved_tstp = self._NOT_SAVED
+
+    def _restore_ctrl_z(self):
+        if self._saved_tstp is self._NOT_SAVED:
+            return
+        # None means the old handler was not set from Python; use the default
+        handler = signal.SIG_DFL if self._saved_tstp is None else self._saved_tstp
+        self._saved_tstp = self._NOT_SAVED
+        signal.signal(signal.SIGTSTP, handler)
 
     def acquire(self):
         if self._f is not None:
@@ -108,15 +186,22 @@ class UsageLedger():
         except FileNotFoundError:
             # nothing recorded yet, so nothing to lock
             return self
+        # also ignored while waiting: a stopped waiter could be granted the lock
+        self._ignore_ctrl_z()
         try:
-            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            print("Waiting for another launch on this account to be recorded ...")
             try:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                print("Waiting for another launch on this account to be recorded ...")
+                pid = _lock_holder_pid(f)
+                if pid is not None:
+                    print(describe_lock_holder(pid)[0])
+                print("Press Ctrl-C to stop waiting.")
                 fcntl.lockf(f, fcntl.LOCK_EX)
-            except BaseException:
-                f.close()
-                raise
+        except BaseException:
+            f.close()
+            self._restore_ctrl_z()
+            raise
         self._f = f
         return self
 
@@ -128,6 +213,7 @@ class UsageLedger():
         finally:
             self._f.close()
             self._f = None
+            self._restore_ctrl_z()
 
     def __enter__(self):
         return self.acquire()
