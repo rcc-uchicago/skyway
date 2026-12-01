@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 from setuptools import setup
 from glob import glob
 import os
@@ -8,7 +11,7 @@ setup(name='skyway',
     url='https://github.com/ndtrung81/skyway',
     author='Trung Nguyen',
     author_email='ndactrung@gmail.com',
-    license='GPL',
+    license='BSD-3-Clause',
     packages=['skyway'],
     entry_points = {
         "console_scripts": [

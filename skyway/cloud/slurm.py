@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # Maintainer: Trung Nguyen
@@ -256,6 +256,9 @@ class SLURMCluster(Cloud):
         create several nodes (aka instances) given a list of node names using salloc
         for SLURM it is a wrapper of salloc
         '''
+        if not self.check_active():
+            return
+
         user_name = os.environ['USER']
         user_budget = self.get_budget(user_name=user_name, verbose=False)
         usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
@@ -477,7 +480,7 @@ class SLURMCluster(Cloud):
             print("", file=output_str)
         return nodes, output_str
 
-    def get_running_cost(self, verbose=True, user_name=None):
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
         total_cost = 0.0
         if user_name is None:
             user_name = os.environ['USER']

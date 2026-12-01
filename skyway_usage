@@ -1,9 +1,11 @@
 #!/usr/bin/env python
+
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
 import argparse
 from datetime import datetime, timezone
 from io import StringIO
 import os
-import re
 import shutil
 from subprocess import PIPE, Popen
 
@@ -11,6 +13,7 @@ import pandas as pd
 from tabulate import tabulate
 
 import skyway
+from skyway.cloud.core import is_projected_cost
 from skyway.cloud.aws import *
 from skyway.cloud.gcp import *
 from skyway.cloud.azure import *
@@ -20,21 +23,14 @@ from skyway.cloud.oci import *
 import colorama
 from colorama import Fore
 
-# export SKYWAYROOT=/project/rcc/trung/skyway-github
+# export SKYWAYROOT=/path/to/skyway
 #./skyway_list --account=rcc-aws
 
 # --- reconcile helpers -------------------------------------------------------
 
-_MINUTE_EPSILON = 0.01   # tolerance for whole-minute cost projection detection
-
-
 def _is_projection(cost, unit_price):
     """Return True if cost looks like a whole-minute walltime projection."""
-    if unit_price <= 0 or cost <= 0:
-        return False
-    implied_minutes = cost / unit_price * 60.0
-    rounded = round(implied_minutes)
-    return rounded >= 1 and abs(implied_minutes - rounded) <= _MINUTE_EPSILON
+    return is_projected_cost(cost, unit_price)
 
 
 def _not_latest_run(df, indices):
@@ -63,59 +59,22 @@ def _not_latest_run(df, indices):
 
 
 def _aws_stop_time(account, instance_id):
-    """
-    Return the actual stop time for a stopped AWS instance, or None.
-
-    Checks the SkywayStopTime instance tag first (written by skyway_batch
-    background jobs just before shutdown). Falls back to the timestamp embedded
-    in StateTransitionReason for instances stopped via the AWS API; that field
-    has no timestamp for OS-initiated shutdowns, so returns None in that case.
-    """
+    """Return the actual stop time for a stopped AWS instance, or None."""
     try:
         instances = list(account.ec2.instances.filter(InstanceIds=[instance_id]))
-        if not instances:
-            return None
-        inst = instances[0]
-        if inst.state['Name'] not in ('stopped', 'terminated'):
-            return None
-        for tag in (inst.tags or []):
-            if tag['Key'] == 'SkywayStopTime':
-                try:
-                    return datetime.strptime(tag['Value'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
-                except ValueError:
-                    pass
-        reason = inst.state_transition_reason or ''
-        m = re.search(r'\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GMT\)', reason)
-        if m:
-            return datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+        if instances:
+            return account.get_last_stop_time(instances[0])
     except Exception as e:
         print(f"  WARNING: could not look up stop time for {instance_id}: {e}")
     return None
 
 
 def _gcp_stop_time(account, instance_id):
-    """
-    Return the actual stop time for a stopped GCP instance via lastStopTimestamp,
-    or None if the instance is still running or the field is absent.
-    """
+    """Return the actual stop time for a stopped GCP instance, or None."""
     try:
         for node in account.driver.list_nodes():
-            if str(node.id) != str(instance_id):
-                continue
-            if node.state not in ('terminated', 'stopped'):
-                return None
-            self_link = node.extra.get('selfLink', '')
-            if not self_link:
-                return None
-            path = self_link.split('/projects/' + str(node.driver.project), 1)[-1]
-            obj = node.driver.connection.request(path).object or {}
-            stop_ts = obj.get('lastStopTimestamp')
-            if stop_ts:
-                for fmt in ('%Y-%m-%dT%H:%M:%S.%f%z', '%Y-%m-%dT%H:%M:%S%z'):
-                    try:
-                        return datetime.strptime(stop_ts, fmt)
-                    except ValueError:
-                        continue
+            if str(node.id) == str(instance_id):
+                return account.get_last_stop_time(node)
     except Exception as e:
         print(f"  WARNING: could not look up stop time for {instance_id}: {e}")
     return None
@@ -286,12 +245,8 @@ class InstanceDescriptor:
         self.user = os.environ['USER']
 
     def getUsage(self, user_name):
-        # retrieve from database for the given account
-        user_budget = self.account.get_budget(user_name=user_name, verbose=False)
-        accumulating_cost, _ = self.account.get_cost_and_usage_from_db(user_name=user_name)
-        running_cost = self.account.get_running_cost(verbose=False, user_name=user_name)
-        remaining_balance = float(user_budget) - float(accumulating_cost) - float(running_cost)
-        return user_budget, accumulating_cost, running_cost, remaining_balance
+        # (budget, spent, reserved, balance) from the database and the running instances
+        return self.account.get_spending(user_name)
 
     def getUsageHistory(self, user_name):
         df = self.account.get_usage_history_from_db(user_name=user_name)
@@ -355,16 +310,19 @@ if __name__ == "__main__":
 
     # reconcile stale usage rows against the cloud before displaying
     if reconcile:
+        if not instanceDescriptor.account.is_admin():
+            raise SystemExit(f"--reconcile is restricted to the admins of {account_name} "
+                             f"({', '.join(instanceDescriptor.account.get_admins())}).")
         reconcile_user = user_name if user_name is not None else os.environ['USER']
         _reconcile(instanceDescriptor.account, vendor_name, reconcile_user, apply_changes)
         print("")
 
     # usage
-    headers = ["User", 'Allocation', 'Usage', 'Running', 'Balance']
+    headers = ["User", 'Allocation', 'Spent', 'Reserved', 'Balance']
     data = []
     for uname in users_to_show:
-        user_budget, usage, running_cost, balance = instanceDescriptor.getUsage(uname)
-        data.append([uname, user_budget, f"${usage:.4f}", f"${running_cost:.4f}", f"${balance:.4f}"])
+        user_budget, spent, reserved, balance = instanceDescriptor.getUsage(uname)
+        data.append([uname, f"{user_budget:g}", f"${spent:.4f}", f"${reserved:.4f}", f"${balance:.4f}"])
     print(tabulate(data, headers=headers))
 
     if byjob == True:
@@ -380,8 +338,11 @@ if __name__ == "__main__":
                 print(df)
 
     print("NOTE:")
-    print("  + Running: live cost of currently active instances.")
-    print("  + Usage and balance will be updated in the database after instances are terminated or stopped.")
+    print("  + Spent: finished sessions plus the cost so far of running instances.")
+    print("  + Reserved: the rest of each running instance's cost up to its walltime,")
+    print("    held so that new instances cannot overdraw the budget.")
+    print("  + Balance = Allocation - Spent - Reserved. Stopping an instance before its")
+    print("    walltime returns the unused part of its reservation.")
     if byjob == True:
         print("  + An upward jump in Balance between two jobs indicates a budget adjustment.")
         print("    The jump size equals the amount added (new_budget - old_budget).")

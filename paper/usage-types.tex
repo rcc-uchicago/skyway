@@ -1,0 +1,37 @@
+% Node types used from 2025-11-01 to 2026-10-30, written by paper/make_usage_types.py; do not edit by hand.
+% Columns: node type, vCPUs, memory (GB), GPUs, sessions, instance-hours, cost.
+\tablegroup{7}{CPU-only (18 node types)}
+\texttt{c2d-standard-56} & 56 & 224 & -- & 763 & 11,197 & \$28,463 \\
+\texttt{n2d-standard-64} & 64 & 256 & -- & 257 & 8,324 & \$22,506 \\
+\texttt{c2-standard-60} & 60 & 240 & -- & 55 & 2,587 & \$7,970 \\
+\texttt{n1-standard-2} & 2 & 7.5 & -- & 55 & 2,000 & \$140 \\
+\texttt{n4d-standard-96} & 96 & 384 & -- & 43 & 1,552 & \$6,311 \\
+\texttt{c2-standard-30} & 30 & 120 & -- & 3 & 477 & \$746 \\
+\texttt{h4d-highmem-192} & 192 & 1488 & -- & 9 & 349 & \$3,083 \\
+\texttt{c2d-standard-32} & 32 & 128 & -- & 2 & 337 & \$490 \\
+\texttt{c2-standard-16} & 16 & 64 & -- & 3 & 336 & \$281 \\
+\texttt{n1-standard-1} & 1 & 3.75 & -- & 84 & 205 & \$11 \\
+\texttt{n2d-standard-48} & 48 & 192 & -- & 6 & 103 & \$210 \\
+\texttt{c2-standard-8} & 8 & 32 & -- & 10 & 46 & \$19 \\
+\texttt{c2-standard-4} & 4 & 16 & -- & 25 & 41 & \$9 \\
+\texttt{n1-standard-16} & 16 & 60 & -- & 44 & 24 & \$18 \\
+\texttt{h4d-standard-192} & 192 & 720 & -- & 1 & 2 & \$17 \\
+\texttt{c3d-standard-180} & 180 & 720 & -- & 3 & 2 & \$17 \\
+\texttt{c4d-standard-192} & 192 & 744 & -- & 2 & 2 & \$18 \\
+\texttt{e2-standard-8} & 8 & 32 & -- & 2 & 0 & \$0 \\
+\tablegroup{7}{GPU (13 node types)}
+\texttt{g2-standard-8} & 8 & 32 & 1$\times$ L4 & 371 & 3,235 & \$2,750 \\
+\texttt{g2-standard-24} & 24 & 96 & 2$\times$ L4 & 496 & 3,006 & \$6,012 \\
+\texttt{g2-standard-48} & 48 & 192 & 4$\times$ L4 & 159 & 2,541 & \$10,164 \\
+\texttt{g2-standard-16} & 16 & 64 & 1$\times$ L4 & 140 & 2,219 & \$2,551 \\
+\texttt{a2-highgpu-1g} & 12 & 85 & 1$\times$ A100 40GB & 237 & 1,843 & \$6,765 \\
+\texttt{g2-standard-12} & 12 & 48 & 1$\times$ L4 & 46 & 1,727 & \$1,727 \\
+\texttt{a2-highgpu-2g} & 24 & 170 & 2$\times$ A100 40GB & 43 & 894 & \$6,571 \\
+\texttt{g2-standard-4} & 4 & 16 & 1$\times$ L4 & 45 & 758 & \$538 \\
+\texttt{a2-megagpu-16g} & 96 & 1360 & 16$\times$ A100 40GB & 8 & 758 & \$42,272 \\
+\texttt{g2-standard-32} & 32 & 128 & 1$\times$ L4 & 8 & 196 & \$340 \\
+\texttt{a3-highgpu-8g} & 208 & 1872 & 8$\times$ H100 & 2 & 11 & \$977 \\
+\texttt{g4-standard-48} & 48 & 180 & 1$\times$ RTX PRO 6000 & 1 & 1 & \$3 \\
+\texttt{a3-megagpu-8g} & 208 & 1872 & 8$\times$ H100 & 2 & 0 & \$9 \\
+\midrule
+Total (31 node types) & & & & 2,925 & 44,775 & \$150,988 \\

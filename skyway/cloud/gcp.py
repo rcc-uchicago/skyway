@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # pip install apache-libcloud cryptography paramiko
@@ -19,7 +19,7 @@ from tabulate import tabulate
 import time
 import traceback
 
-from .core import Cloud, parse_walltime, walltime_boot_script, is_capacity_error
+from .core import Cloud, UsageLedger, parse_walltime, walltime_boot_script, is_capacity_error
 from .. import utils
 
 from colorama import Fore
@@ -79,10 +79,17 @@ class GCP(Cloud):
         except Exception as e:
             print(f"An error occurred: {e}")
 
-        pem_file_full_path = account_path + self.account['key_name'] + '.pem'
-        self.my_ssh_private_key =  f"~/.my_gcp_ssh_key.pem"
-        cmd = f"cp {pem_file_full_path} {self.my_ssh_private_key}; chmod 600 {self.my_ssh_private_key}"
-        p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+        # Each user has their own key pair, made on first use, so that only the
+        # user (and the admin, see get_ssh_keys_metadata) can log in to their
+        # instances. A shared private key would let any user log in to the
+        # instances of the others.
+        self.my_ssh_private_key = "~/.ssh/skyway_gcp"
+        key_path = os.path.expanduser(self.my_ssh_private_key)
+        if not os.path.isfile(key_path):
+            os.makedirs(os.path.dirname(key_path), mode=0o700, exist_ok=True)
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '',
+                            '-C', f"{os.environ.get('USER', '')}@skyway",
+                            '-f', key_path], check=True)
 
         assert(self.driver != False)
 
@@ -303,6 +310,37 @@ class GCP(Cloud):
         }
         return state_map.get(tpu_node.state, 'unknown')
 
+    def get_instance_service_account(self):
+        '''
+        Service account attached to the VMs and TPU nodes this account creates.
+
+        'instance_service_account' in the account YAML should name an account
+        with only the roles jobs need (storage, logging, Vertex AI), so that a
+        user on an instance cannot create more instances with its credentials.
+        Without the key the instances get 'service_account', the account
+        Skyway itself authenticates with.
+        '''
+        return self.account.get('instance_service_account') or self.account['service_account']
+
+    def get_ssh_keys_metadata(self, user_name):
+        '''
+        The 'ssh-keys' metadata of an instance of user_name: the public key of
+        the user and, if 'admin_ssh_key' is in the account YAML, the admin public
+        key etc/accounts/<admin_ssh_key>.pub for the login 'skyway-admin'.
+        Only public keys are read; the admin private key stays with the admin.
+        The instances also get 'block-project-ssh-keys', so that keys in the
+        project-wide metadata cannot log in to them.
+        '''
+        cmd = f"ssh-keygen -y -f {self.my_ssh_private_key}"
+        p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
+        keys = [f"{user_name}:{p.stdout.strip()}"]
+        admin_key = self.account.get('admin_ssh_key')
+        if admin_key:
+            pub_file = os.environ['SKYWAYROOT'] + '/etc/accounts/' + admin_key + '.pub'
+            with open(pub_file) as f:
+                keys.append(f"skyway-admin:{f.read().strip()}")
+        return '\n'.join(keys)
+
     def _create_tpu_node(self, node_name, node_cfg, zone, user_name, ssh_key_metadata):
         from google.cloud import tpu_v2
         node = tpu_v2.Node()
@@ -320,8 +358,14 @@ class GCP(Cloud):
         network_config.network = f"projects/{self.project_id}/global/networks/{vpc_name}"
         network_config.subnetwork = f"projects/{self.project_id}/regions/{region}/subnetworks/{subnet_name}"
         node.network_config = network_config
-        node.metadata = {'ssh-keys': ssh_key_metadata}
+        node.metadata = {'ssh-keys': ssh_key_metadata, 'block-project-ssh-keys': 'TRUE'}
         node.labels = {'user': user_name, 'node_name': node_name}
+        # without a service account the TPU VM runs as the project's default
+        # Compute Engine service account
+        if self.account.get('instance_service_account'):
+            node.service_account = tpu_v2.ServiceAccount(
+                email=self.account['instance_service_account'],
+                scope=['https://www.googleapis.com/auth/cloud-platform'])
         parent = self._tpu_parent(zone)
         request = tpu_v2.CreateNodeRequest(parent=parent, node_id=node_name, node=node)
         operation = self.tpu_client.create_node(request=request)
@@ -344,6 +388,17 @@ class GCP(Cloud):
         name = f"{self._tpu_parent(zone)}/nodes/{node_name}"
         operation = self.tpu_client.start_node(request=tpu_v2.StartNodeRequest(name=name))
         return operation.result()
+
+    def _set_tpu_ssh_keys(self, tpu_node, ssh_key_metadata):
+        from google.cloud import tpu_v2
+        from google.protobuf import field_mask_pb2
+        metadata = dict(tpu_node.metadata)
+        metadata['ssh-keys'] = ssh_key_metadata
+        metadata['block-project-ssh-keys'] = 'TRUE'
+        node = tpu_v2.Node(name=tpu_node.name, metadata=metadata)
+        request = tpu_v2.UpdateNodeRequest(
+            node=node, update_mask=field_mask_pb2.FieldMask(paths=['metadata']))
+        return self.tpu_client.update_node(request=request).result()
 
     def _list_tpu_nodes(self):
         from google.cloud import tpu_v2
@@ -388,6 +443,23 @@ class GCP(Cloud):
         if not ts:
             return None
         return datetime.strptime(ts, '%Y-%m-%dT%H:%M:%S.%f%z')
+
+    def get_last_stop_time(self, node):
+        """
+        When a stopped node last stopped (lastStopTimestamp), or None if the
+        node is still running or the field is absent.
+        """
+        if node.state not in ('terminated', 'stopped'):
+            return None
+        ts = self.get_raw_instance(node).get('lastStopTimestamp')
+        if not ts:
+            return None
+        for fmt in ('%Y-%m-%dT%H:%M:%S.%f%z', '%Y-%m-%dT%H:%M:%S%z'):
+            try:
+                return datetime.strptime(ts, fmt)
+            except ValueError:
+                continue
+        return None
 
     def get_group_members(self):
         """
@@ -577,6 +649,9 @@ class GCP(Cloud):
         Return: a dictionary of instance ID (i.e., names) for created instances.
         """
         self.capacity_exhausted = False
+        if not self.check_active():
+            return
+
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
 
@@ -587,10 +662,7 @@ class GCP(Cloud):
 
         user_name = os.environ['USER']
         user_budget = self.get_budget(user_name=user_name, verbose=False)
-        usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-        running_cost = self.get_running_cost(verbose=False)
-        usage = usage + running_cost
-        remaining_balance = user_budget - usage
+        _, usage, remaining_balance = self.get_available_balance(user_name)
         unit_price = node_cfg['price']
 
         if walltime is None or walltime == "":
@@ -651,10 +723,19 @@ class GCP(Cloud):
             if image_id != "":
                 vm_image = image_id
 
-            cmd = f"ssh-keygen -y -f {self.my_ssh_private_key}"
-            p = subprocess.run(cmd, shell=True, text=True, capture_output=True)
-            public_key_from_pem = p.stdout.split(' ')[1].strip()
-            user_name_pub_key = f"{user_name}:ssh-rsa {public_key_from_pem}"
+            user_name_pub_key = self.get_ssh_keys_metadata(user_name)
+
+            # Hold the ledger from the budget check until this session is
+            # recorded, so concurrent launches cannot all pass the check
+            # against the same balance. Checked per node: a request for
+            # several nodes is charged for each of them.
+            ledger = UsageLedger(self.usage_history).acquire()
+            _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+            if remaining_balance <= 0 or remaining_balance < projected_cost:
+                ledger.release()
+                print(f"Available: ${remaining_balance:.3f}")
+                print(f"The current budget is not sufficient for {node_name}: {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                break
 
             # Everything up to the SSH shutdown call runs with no walltime timer
             # armed from the client side; on Ctrl-C delete what was created.
@@ -695,7 +776,7 @@ class GCP(Cloud):
                                                             ex_network=network,
                                                             ex_subnetwork=subnet,
                                                             ex_service_accounts=[{
-                                                                'email': self.account['service_account'],
+                                                                'email': self.get_instance_service_account(),
                                                                 'scopes': scopes
                                                             }],
                                                             ex_labels={'goog-ec-src': 'vm_add-gcloud', 'node_name': node_name, 'user': user_name},
@@ -711,6 +792,7 @@ class GCP(Cloud):
                                                             ex_automatic_restart=False,
                                                             ex_tags=tags,
                                                             ex_metadata={'ssh-keys': user_name_pub_key,
+                                                                         'block-project-ssh-keys': 'TRUE',
                                                                          'startup-script': walltime_boot_script(walltime_in_minutes)},
                                                             ex_disk_type=boot_disk_type)
                             running = self.driver.wait_until_running([created_node])
@@ -786,20 +868,18 @@ class GCP(Cloud):
                 running_time = timedelta(hours=walltime_hours)
                 instance_unit_cost = self.get_unit_price_instance(node_obj)
                 projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
+                # read through the ledger: reading the PKL by path would drop the lock
+                df = ledger.read()
+                remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
                 end_time = creation_time + running_time
                 end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
                 data = [user_name, node_id, node_size,
                         creation_time_str, end_time_str, projected_running_cost, remaining_balance]
 
-                if os.path.isfile(self.usage_history):
-                    df = pd.read_pickle(self.usage_history)
-                else:
-                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
-
                 df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-                df.to_pickle(self.usage_history)
+                ledger.write(df)
+                ledger.release()
                 interrupt_state.update(node_id=node_id, session_start=creation_time,
                                        unit_price=instance_unit_cost)
 
@@ -830,6 +910,8 @@ class GCP(Cloud):
             except KeyboardInterrupt:
                 self._cleanup_interrupted_create(node_name, _is_tpu, interrupt_state)
                 raise
+            finally:
+                ledger.release()
 
             if self.post_boot_script != "":
                 print("✓ Running the post boot script...")
@@ -1001,6 +1083,9 @@ class GCP(Cloud):
         restart all the nodes (instances) given the list of node names
         node_names = list of node names as strings
         '''
+        if not self.check_active():
+            return
+
         if isinstance(node_names, str): node_names = [node_names]
         if isinstance(IDs, str): IDs = [IDs]
 
@@ -1023,11 +1108,15 @@ class GCP(Cloud):
                     print(f"Cannot restart an instance {node.name} created by other users")
                     continue
 
+                # record the last session before the budget check, so a stale
+                # projection does not count against the balance, and before the
+                # start, which replaces the timestamps that identify the session
+                self.close_previous_session(node, node.id,
+                                            self.get_unit_price_instance(node),
+                                            node.name)
+
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-                running_cost = self.get_running_cost(verbose=False)
-                usage = usage + running_cost
-                remaining_balance = user_budget - usage
+                _, usage, remaining_balance = self.get_available_balance(user_name)
                 unit_price = self.get_unit_price_instance(node)
                 projected_cost = unit_price * walltime_hours
 
@@ -1047,69 +1136,83 @@ class GCP(Cloud):
                     if response == 'n':
                         return
 
-                print(Fore.BLUE + f"Allocating an instance ...\n", end=" ")
-
-                # Instances created before automaticRestart was pinned off still
-                # carry GCE's default of true. Correct it here, while the node is
-                # stopped, so it cannot be silently powered back up later without
-                # a walltime timer or a usage row. Never leave on_host_maintenance
-                # unset: libcloud resets an omitted field to the GCE default,
-                # which would try to put MIGRATE on a GPU instance.
+                # hold the ledger from the budget check until this session is
+                # recorded, so concurrent restarts cannot all pass the check against
+                # the same balance (see UsageLedger)
+                ledger = UsageLedger(self.usage_history).acquire()
                 try:
-                    self.driver.ex_set_node_scheduling(
-                        node, on_host_maintenance='TERMINATE',
-                        automatic_restart=False)
-                except Exception as e:
-                    print(f"WARNING: could not disable automaticRestart for "
-                          f"{node.name}: {e}")
+                    _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+                    if remaining_balance <= 0 or remaining_balance < projected_cost:
+                        print(f"Available: ${remaining_balance:.3f}")
+                        print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                        return
 
-                # GCE reruns the startup-script on every boot, so point it at
-                # this session's walltime; otherwise the creation walltime would
-                # be armed at boot and could race the SSH shutdown below.
-                try:
-                    items = node.extra.get('metadata', {}).get('items', [])
-                    metadata = {item['key']: item['value'] for item in items}
-                    metadata['startup-script'] = walltime_boot_script(walltime_in_minutes)
-                    self.driver.ex_set_node_metadata(node, metadata)
-                except Exception as e:
-                    print(f"WARNING: could not update the walltime startup-script for "
-                          f"{node.name}: {e}")
+                    print(Fore.BLUE + f"Allocating an instance ...\n", end=" ")
 
-                self.driver.ex_start_node(node)
+                    # Instances created before automaticRestart was pinned off still
+                    # carry GCE's default of true. Correct it here, while the node is
+                    # stopped, so it cannot be silently powered back up later without
+                    # a walltime timer or a usage row. Never leave on_host_maintenance
+                    # unset: libcloud resets an omitted field to the GCE default,
+                    # which would try to put MIGRATE on a GPU instance.
+                    try:
+                        self.driver.ex_set_node_scheduling(
+                            node, on_host_maintenance='TERMINATE',
+                            automatic_restart=False)
+                    except Exception as e:
+                        print(f"WARNING: could not disable automaticRestart for "
+                              f"{node.name}: {e}")
 
-                running = self.driver.wait_until_running([node])
-                node, _ = running[0]
+                    # GCE reruns the startup-script on every boot, so point it at
+                    # this session's walltime; otherwise the creation walltime would
+                    # be armed at boot and could race the SSH shutdown below.
+                    # Also replace the ssh-keys with the current keys of the user
+                    # and the admin, which drops the keys of earlier versions
+                    # (e.g. a private key shared by all the users).
+                    try:
+                        items = node.extra.get('metadata', {}).get('items', [])
+                        metadata = {item['key']: item['value'] for item in items}
+                        metadata['startup-script'] = walltime_boot_script(walltime_in_minutes)
+                        metadata['ssh-keys'] = self.get_ssh_keys_metadata(user_name)
+                        metadata['block-project-ssh-keys'] = 'TRUE'
+                        self.driver.ex_set_node_metadata(node, metadata)
+                    except Exception as e:
+                        print(f"WARNING: could not update the startup-script and ssh-keys for "
+                              f"{node.name}: {e}")
 
-                # creation time is the first time the instance was created
-                creation_time_str = node.extra.get('creationTimestamp')
-                creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
+                    self.driver.ex_start_node(node)
 
-                # for restarting a node, let's use current_time for start time
-                local_tz = datetime.now().astimezone().tzinfo
-                current_time = datetime.now(local_tz)
-                current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
+                    running = self.driver.wait_until_running([node])
+                    node, _ = running[0]
 
-                running_time = timedelta(hours=walltime_hours)
-                instance_unit_cost = self.get_unit_price_instance(node)
-                projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-                end_time = current_time + running_time
-                end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
+                    # creation time is the first time the instance was created
+                    creation_time_str = node.extra.get('creationTimestamp')
+                    creation_time = datetime.strptime(creation_time_str, '%Y-%m-%dT%H:%M:%S.%f%z')
 
-                # store the record into the database before SSH so the session
-                # is always recorded even if the SSH step fails
-                data = [user_name, node.id, node.size,
-                        current_time_str, end_time_str, projected_running_cost, remaining_balance]
+                    # for restarting a node, let's use current_time for start time
+                    local_tz = datetime.now().astimezone().tzinfo
+                    current_time = datetime.now(local_tz)
+                    current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
-                if os.path.isfile(self.usage_history):
-                    df = pd.read_pickle(self.usage_history)
-                else:
-                    df = pd.DataFrame([], columns=['User','InstanceID','InstanceType','Start','End', 'Cost', 'Balance'])
+                    running_time = timedelta(hours=walltime_hours)
+                    instance_unit_cost = self.get_unit_price_instance(node)
+                    projected_running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
+                    df = ledger.read()
+                    remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
+                    end_time = current_time + running_time
+                    end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
 
-                # prepend the database with the new session of this instance ID
-                # meaning that there are duplicated instance IDs in the database (intentionally)
-                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-                df.to_pickle(self.usage_history)
+                    # store the record into the database before SSH so the session
+                    # is always recorded even if the SSH step fails
+                    data = [user_name, node.id, node.size,
+                            current_time_str, end_time_str, projected_running_cost, remaining_balance]
+
+                    # prepend the database with the new session of this instance ID
+                    # meaning that there are duplicated instance IDs in the database (intentionally)
+                    df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                    ledger.write(df)
+                finally:
+                    ledger.release()
 
                 time.sleep(30)
 
@@ -1154,10 +1257,7 @@ class GCP(Cloud):
                     print(f"Cannot restart an instance {short_name} created by other users")
                     continue
                 user_budget = self.get_budget(user_name=user_name, verbose=False)
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-                running_cost = self.get_running_cost(verbose=False)
-                usage = usage + running_cost
-                remaining_balance = user_budget - usage
+                _, usage, remaining_balance = self.get_available_balance(user_name)
                 unit_price = self.get_unit_price_instance(tpu_node)
                 projected_cost = unit_price * walltime_hours
 
@@ -1175,47 +1275,63 @@ class GCP(Cloud):
                     response = input(f"Do you want to restart the instance of type {tpu_node.accelerator_type} (${unit_price}/hr)? (y/n) ")
                     if response == 'n':
                         return
-                print(Fore.BLUE + f"Allocating a TPU VM ...\n", end=" ")
-                refreshed_tpu = self._start_tpu_node(short_name, tpu_zone)
-                local_tz = datetime.now().astimezone().tzinfo
-                current_time = datetime.now(local_tz)
-                current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
-                time.sleep(30)
-                host = self._get_tpu_external_ip(refreshed_tpu)
+                # hold the ledger from the budget check until this session is
+                # recorded, so concurrent restarts cannot all pass the check against
+                # the same balance (see UsageLedger)
+                ledger = UsageLedger(self.usage_history).acquire()
                 try:
-                    utils.ssh_until_success(
-                        host,
-                        user_name,
-                        self.my_ssh_private_key,
-                        f"sudo shutdown -P +{walltime_in_minutes}",
-                    )
-                except RuntimeError as e:
-                    # No usage row yet on this path -- it is written below.
-                    self._abort_restart_session(
-                        None, unit_price, short_name, str(e),
-                        lambda: self._stop_tpu_node(short_name, tpu_zone))
-                    traceback.print_exc()
-                    continue
-                if self.post_boot_script != "":
-                    script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
-                    script_cmd = utils.script2cmd(script_file)
-                    utils.run_post_boot_script(host, user_name, self.my_ssh_private_key, script_cmd)
-                print(f'\nTPU VM {short_name} is up.')
-                print("To connect to the instance, run:")
-                print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host}")
-                running_time = timedelta(hours=walltime_hours)
-                projected_running_cost = running_time.total_seconds() / 3600.0 * unit_price
-                usage, remaining_balance = self.get_cost_and_usage_from_db(user_name=user_name)
-                end_time = current_time + running_time
-                end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
-                data = [user_name, refreshed_tpu.name, refreshed_tpu.accelerator_type,
-                        current_time_str, end_time_str, projected_running_cost, remaining_balance]
-                if os.path.isfile(self.usage_history):
-                    df = pd.read_pickle(self.usage_history)
-                else:
-                    df = pd.DataFrame([], columns=['User', 'InstanceID', 'InstanceType', 'Start', 'End', 'Cost', 'Balance'])
-                df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
-                df.to_pickle(self.usage_history)
+                    _, usage, remaining_balance = self.get_available_balance(user_name, ledger.read())
+                    if remaining_balance <= 0 or remaining_balance < projected_cost:
+                        print(f"Available: ${remaining_balance:.3f}")
+                        print(f"The current budget is not sufficient for {walltime_str} at ${unit_price}/hr (projected cost: ${projected_cost:.3f}).")
+                        return
+
+                    print(Fore.BLUE + f"Allocating a TPU VM ...\n", end=" ")
+                    # replace the ssh-keys with the current keys of the user and
+                    # the admin, as for the VMs
+                    try:
+                        self._set_tpu_ssh_keys(tpu_node, self.get_ssh_keys_metadata(user_name))
+                    except Exception as e:
+                        print(f"WARNING: could not update the ssh-keys for {short_name}: {e}")
+                    refreshed_tpu = self._start_tpu_node(short_name, tpu_zone)
+                    local_tz = datetime.now().astimezone().tzinfo
+                    current_time = datetime.now(local_tz)
+                    current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
+                    time.sleep(30)
+                    host = self._get_tpu_external_ip(refreshed_tpu)
+                    try:
+                        utils.ssh_until_success(
+                            host,
+                            user_name,
+                            self.my_ssh_private_key,
+                            f"sudo shutdown -P +{walltime_in_minutes}",
+                        )
+                    except RuntimeError as e:
+                        # No usage row yet on this path -- it is written below.
+                        self._abort_restart_session(
+                            None, unit_price, short_name, str(e),
+                            lambda: self._stop_tpu_node(short_name, tpu_zone))
+                        traceback.print_exc()
+                        continue
+                    if self.post_boot_script != "":
+                        script_file = os.environ['SKYWAYROOT'] + "/etc/accounts/" + self.post_boot_script
+                        script_cmd = utils.script2cmd(script_file)
+                        utils.run_post_boot_script(host, user_name, self.my_ssh_private_key, script_cmd)
+                    print(f'\nTPU VM {short_name} is up.')
+                    print("To connect to the instance, run:")
+                    print(f"  ssh -i {self.my_ssh_private_key} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {user_name}@{host}")
+                    running_time = timedelta(hours=walltime_hours)
+                    projected_running_cost = running_time.total_seconds() / 3600.0 * unit_price
+                    df = ledger.read()
+                    remaining_balance = user_budget - df.loc[df['User'] == user_name].astype({'Cost': float})['Cost'].sum()
+                    end_time = current_time + running_time
+                    end_time_str = end_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
+                    data = [user_name, refreshed_tpu.name, refreshed_tpu.accelerator_type,
+                            current_time_str, end_time_str, projected_running_cost, remaining_balance]
+                    df = pd.concat([pd.DataFrame([data], columns=df.columns), df], ignore_index=True)
+                    ledger.write(df)
+                finally:
+                    ledger.release()
 
     def get_node_connection_info(self, node_id):
         node = None
@@ -1337,10 +1453,16 @@ class GCP(Cloud):
                     if response != 'y':
                         continue
 
+                # a deleted instance no longer reports when it stopped, so
+                # record the last session first
+                if not was_running:
+                    self.close_previous_session(node, node.id,
+                                                instance_unit_cost, node.name)
+
                 self.driver.destroy_node(node)
 
                 if not was_running:
-                    print(f"{node.name} was already stopped; usage history left unchanged.")
+                    print(f"{node.name} was already stopped; no additional cost.")
                     continue
 
                 # record the running time and cost
@@ -1397,7 +1519,7 @@ class GCP(Cloud):
                         continue
                 self._destroy_tpu_node(short_name, tpu_zone)
                 if not was_running:
-                    print(f"{short_name} was already stopped; usage history left unchanged.")
+                    print(f"{short_name} was already stopped; no additional cost.")
                     continue
                 creation_time_str = creation_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
                 current_time_str = current_time.strftime('%Y-%m-%dT%H:%M:%S.%f%z')
@@ -1515,13 +1637,9 @@ class GCP(Cloud):
         """
         return self.driver.list_nodes()
 
-    def get_running_cost(self, verbose=True, user_name=None):
-
+    def get_running_sessions(self, user_name):
         current_time = datetime.now(timezone.utc)
-        if user_name is None:
-            user_name = os.environ['USER']
-        nodes = []
-        total_cost = 0.0
+        sessions = []
         for node in self.driver.list_nodes():
             if self.get_instance_name(node) in self.account['protected_nodes']:
                 continue
@@ -1540,9 +1658,8 @@ class GCP(Cloud):
 
                     instance_unit_cost = self.get_unit_price_instance(node)
                     running_cost = running_time.total_seconds()/3600.0 * instance_unit_cost
-                    total_cost = total_cost + running_cost
-
-                    nodes.append([node.name, node.size, node.id, node.public_ips[0], running_time, running_cost])
+                    sessions.append({'id': node.id, 'start': session_start, 'cost': running_cost,
+                                     'row': [node.name, node.size, node.id, node.public_ips[0], running_time, running_cost]})
 
         if self.tpu_client is not None:
             for tpu_node in self._list_tpu_nodes():
@@ -1558,14 +1675,27 @@ class GCP(Cloud):
                 running_time = current_time - creation_time
                 instance_unit_cost = self.get_unit_price_instance(tpu_node)
                 running_cost = running_time.total_seconds() / 3600.0 * instance_unit_cost
-                total_cost += running_cost
                 external_ip = self._get_tpu_external_ip(tpu_node) or '--'
-                nodes.append([short_name, tpu_node.accelerator_type, tpu_node.name, external_ip, running_time, running_cost])
+                sessions.append({'id': tpu_node.name, 'start': creation_time, 'cost': running_cost,
+                                 'row': [short_name, tpu_node.accelerator_type, tpu_node.name, external_ip, running_time, running_cost]})
+        return sessions
 
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
+        '''
+        Live cost of the user's running instances that the usage history does
+        not already hold (see unrecorded_running_cost). Pass df when the PKL
+        is locked by a UsageLedger, so it is not read again by path.
+        '''
+        if user_name is None:
+            user_name = os.environ['USER']
+        if df is None:
+            df = UsageLedger(self.usage_history).read()
+        sessions = self.get_running_sessions(user_name)
+        total_cost = sum(self.unrecorded_running_cost(df, s['id'], s['start'], s['cost'])
+                         for s in sessions)
         if verbose == True:
-            print(tabulate(nodes, headers=['Name', 'Type', 'Instance ID', 'Host', 'Running Time', 'Running Cost']))
+            print(tabulate([s['row'] for s in sessions], headers=['Name', 'Type', 'Instance ID', 'Host', 'Running Time', 'Running Cost']))
             print("")
-
         return total_cost
 
     def get_private_key(self):

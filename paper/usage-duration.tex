@@ -1,0 +1,52 @@
+% Session durations: number of sessions by instance class (top), and share of
+% the instance-hours held by each duration bucket (bottom), on a shared x axis.
+% Numbers from skyway_report, 2025-11-01 to 2026-10-30.
+% Requires: tikz. The three colors passed a colorblind-separation check on white;
+% the gold is below 3:1 contrast, so every bar carries its value.
+\definecolor{durcpu}{HTML}{3D94CC}
+\definecolor{durgpu}{HTML}{9B2743}
+\definecolor{durhours}{HTML}{C9A227}
+\begin{tikzpicture}[font=\footnotesize]
+  \def\groupw{1.55}  % width of a bucket
+  \def\barw{0.6}     % width of a bar
+  \def\sessscale{0.0072}  % cm per session
+  \def\hourscale{0.052}   % cm per percent of the hours
+  \def\ybottom{0}
+  \def\ytop{3.75}
+
+  % top panel: sessions, CPU-only and GPU side by side
+  \node[anchor=west, font=\small\bfseries] at (0,\ytop+3.15) {Number of sessions};
+  \foreach \i/\c/\g in {0/70/140, 1/235/317, 2/218/359, 3/271/329,
+                        4/276/256, 5/278/150, 6/4/3, 7/15/4} {
+    \pgfmathsetmacro{\x}{(\i+0.5)*\groupw}
+    \pgfmathsetmacro{\hc}{\c*\sessscale}
+    \pgfmathsetmacro{\hg}{\g*\sessscale}
+    \fill[durcpu] (\x-\barw-0.02,\ytop) rectangle (\x-0.02,\ytop+\hc);
+    \fill[durgpu] (\x+0.02,\ytop) rectangle (\x+\barw+0.02,\ytop+\hg);
+    \node[font=\scriptsize, anchor=south, inner sep=1.5pt] at (\x-0.5*\barw-0.02,\ytop+\hc) {\c};
+    \node[font=\scriptsize, anchor=south, inner sep=1.5pt] at (\x+0.5*\barw+0.02,\ytop+\hg) {\g};
+  }
+  \draw[black!60] (0,\ytop) -- (8*\groupw,\ytop);
+
+  % legend, in the empty space above the longest sessions
+  \fill[durcpu] (9.45,\ytop+2.2) rectangle ++(0.28,0.28);
+  \node[anchor=west] at (9.76,\ytop+2.34) {CPU-only};
+  \fill[durgpu] (9.45,\ytop+1.75) rectangle ++(0.28,0.28);
+  \node[anchor=west] at (9.76,\ytop+1.89) {GPU};
+
+  % bottom panel: share of the instance-hours, all sessions
+  \node[anchor=west, font=\small\bfseries] at (0,\ybottom+3.15) {Share of instance-hours (\%)};
+  \foreach \i/\p in {0/0.0, 1/0.6, 2/3.1, 3/11.0, 4/19.6, 5/50.6, 6/1.6, 7/13.5} {
+    \pgfmathsetmacro{\x}{(\i+0.5)*\groupw}
+    \pgfmathsetmacro{\hp}{\p*\hourscale}
+    \fill[durhours] (\x-\barw,\ybottom) rectangle (\x+\barw,\ybottom+\hp);
+    \node[font=\scriptsize, anchor=south, inner sep=1.5pt] at (\x,\ybottom+\hp) {\p};
+  }
+  \draw[black!60] (0,\ybottom) -- (8*\groupw,\ybottom);
+
+  % shared bucket labels
+  \foreach \i/\l in {0/$<$ 10 min, 1/10 min--1 h, 2/1--4 h, 3/4--12 h,
+                     4/12--24 h, 5/1--3 days, 6/3--7 days, 7/$>$ 7 days} {
+    \node[anchor=north, font=\scriptsize, inner sep=3pt] at ({(\i+0.5)*\groupw},\ybottom) {\l};
+  }
+\end{tikzpicture}

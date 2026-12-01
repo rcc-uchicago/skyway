@@ -1,3 +1,6 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 """
 Unit tests for skyway_batch, in particular for releasing the instance as soon
 as the job script finishes instead of letting it run to the end of the
@@ -79,6 +82,7 @@ def _make_descriptor(vendor_name='aws', script_status=0):
     descriptor.node_type = 't1'
     descriptor.walltime = '06:00:00'
     descriptor.vendor_name = vendor_name
+    descriptor.image_id = ''
     descriptor.user = 'testuser'
 
     account = MagicMock()
@@ -167,6 +171,23 @@ class TestSubmitJob(unittest.TestCase):
         mock_system.assert_called_once_with(
             'skyway_transfer training.py --account=rcc-aws -Jmy-run')
         descriptor.account.release_node.assert_called_once_with('my-run')
+
+    def test_the_account_default_image_is_used_without_an_image_id(self):
+        descriptor = _make_descriptor()
+
+        descriptor.submitJob(script_name='job_script.sh', background=False)
+
+        _, kwargs = descriptor.account.create_nodes.call_args
+        self.assertEqual(kwargs['image_id'], '')
+
+    def test_a_custom_image_is_passed_to_the_backend(self):
+        descriptor = _make_descriptor()
+        descriptor.image_id = 'ai-research2'
+
+        descriptor.submitJob(script_name='job_script.sh', background=False)
+
+        _, kwargs = descriptor.account.create_nodes.call_args
+        self.assertEqual(kwargs['image_id'], 'ai-research2')
 
     def test_on_premises_job_is_addressed_by_host_name(self):
         descriptor = _make_descriptor(vendor_name='rcc-midway3')

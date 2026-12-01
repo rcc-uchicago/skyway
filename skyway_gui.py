@@ -1,11 +1,13 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 # Skyway Dashboard
 # Contact: Trung Nguyen (ndtrung@uchicago.edu)
 # module load python/anaconda-2021.05
 # python -m venv skyway-env
 # source activate skyway-env
 # pip install pandas pyyaml pymysql tabulate boto3 apache-libcloud cryptography paramiko streamlit
-# export SKYWAYROOT=/home/ndtrung/Codes/skyway-github
-# export SKYWAYROOT=/project/rcc/trung/skyway-github
+# export SKYWAYROOT=/path/to/skyway
 
 import skyway
 from skyway.cloud.aws import *
@@ -313,4 +315,4 @@ if __name__ == "__main__":
 
         #st.markdown("#### Usage statistics")
 
-    st.markdown("""Skyway v2.0, Copyright 2022-2025, UChicago Research Computing Center""")
+    st.markdown("""Skyway v2.0, Copyright 2019-2026 Research Computing Center, University of Chicago""")

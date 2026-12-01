@@ -1,0 +1,156 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyperFirstAtBeginDocument{\AtBeginDocument}
+\HyperFirstAtBeginDocument{\ifx\hyper@anchor\@undefined
+\global\let\oldnewlabel\newlabel
+\gdef\newlabel#1#2{\newlabelxx{#1}#2}
+\gdef\newlabelxx#1#2#3#4#5#6{\oldnewlabel{#1}{{#2}{#3}}}
+\AtEndDocument{\ifx\hyper@anchor\@undefined
+\let\newlabel\oldnewlabel
+\fi}
+\fi}
+\global\let\hyper@last\relax 
+\gdef\HyperFirstAtBeginDocument#1{#1}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\Newlabel{author}{1}
+\citation{Marathe2013}
+\citation{ParallelCluster}
+\citation{CycleCloud}
+\citation{CloudBank2021}
+\citation{STRIDES}
+\citation{OpenStack}
+\citation{Yuxing2021}
+\citation{SkyPilot2023,Skypilot}
+\@writefile{toc}{\contentsline {section}{\numberline {1}Introduction}{1}{section.1}\protected@file@percent }
+\citation{Yuxing2021}
+\citation{Slurm2003}
+\citation{ParallelCluster}
+\citation{CycleCloud}
+\citation{ClusterToolkit}
+\citation{SlurmElastic}
+\citation{HTCondorAnnex}
+\citation{Yuxing2021}
+\citation{SkyPilot2023,Skypilot}
+\citation{Parsl2019}
+\citation{funcX2020}
+\citation{ApacheLibcloud}
+\citation{Mithril}
+\@writefile{toc}{\contentsline {section}{\numberline {2}Related work}{2}{section.2}\protected@file@percent }
+\newlabel{sec:related}{{2}{2}{Related work}{section.2}{}}
+\@writefile{toc}{\contentsline {paragraph}{Cloud HPC clusters and cloud bursting}{2}{section*.1}\protected@file@percent }
+\citation{CloudBank2021}
+\citation{Jetstream2021}
+\citation{ACCESS2023}
+\citation{ColdFront2021}
+\citation{XDMoD2015}
+\citation{OnDemand2018}
+\citation{ACCESS2023}
+\@writefile{toc}{\contentsline {paragraph}{Running tasks on cloud resources from Python}{3}{section*.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Allocations and accounting}{3}{section*.3}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces Comparison of Skyway with the tools that provision commercial cloud resources.\relax }}{3}{table.caption.4}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{tab:related}{{1}{3}{Comparison of Skyway with the tools that provision commercial cloud resources.\relax }{table.caption.4}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {3}Design objectives}{3}{section.3}\protected@file@percent }
+\newlabel{sec:design}{{3}{3}{Design objectives}{section.3}{}}
+\citation{pandas2010}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.1}Usage accounting and budget enforcement}{4}{subsection.3.1}\protected@file@percent }
+\newlabel{sec:accounting}{{3.1}{4}{Usage accounting and budget enforcement}{subsection.3.1}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.2}Budget warnings for users and admins}{5}{subsection.3.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.3}Security model and limitations}{6}{subsection.3.3}\protected@file@percent }
+\newlabel{sec:limitations}{{3.3}{6}{Security model and limitations}{subsection.3.3}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.4}Using Skyway as trusted agents}{6}{subsection.3.4}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces Limitations of the present version, and the steps that address them in the configuration of a deployment and in the code of Skyway. The steps already in release 2.2 are marked as done.\relax }}{7}{table.caption.5}\protected@file@percent }
+\newlabel{tab:hardening}{{2}{7}{Limitations of the present version, and the steps that address them in the configuration of a deployment and in the code of Skyway. The steps already in release 2.2 are marked as done.\relax }{table.caption.5}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {3}{\ignorespaces Identities that Skyway uses to manage cloud resources on behalf of a cloud account, and the entries that define them in the account configuration file.\relax }}{7}{table.caption.6}\protected@file@percent }
+\newlabel{tab:identities}{{3}{7}{Identities that Skyway uses to manage cloud resources on behalf of a cloud account, and the entries that define them in the account configuration file.\relax }{table.caption.6}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.5}Using cloud credits from NIH STRIDES and NSF CloudBank}{7}{subsection.3.5}\protected@file@percent }
+\citation{Yuxing2021}
+\citation{Streamlit}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.6}Improvements from version 1.0}{8}{subsection.3.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.7}Changes in release 2.2}{8}{subsection.3.7}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4}Implementation}{8}{section.4}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Architecture of Skyway. Users, cloud account holders and Skyway admins use the tools installed on the HPC login node, which manage the nodes of the cloud accounts, or of an on-prem Slurm cluster, through the \texttt  {skyway} Python package. Users connect to their nodes directly over SSH.\relax }}{9}{figure.caption.7}\protected@file@percent }
+\newlabel{fig:architecture}{{1}{9}{Architecture of Skyway. Users, cloud account holders and Skyway admins use the tools installed on the HPC login node, which manage the nodes of the cloud accounts, or of an on-prem Slurm cluster, through the \texttt {skyway} Python package. Users connect to their nodes directly over SSH.\relax }{figure.caption.7}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {4}{\ignorespaces Features that differ between the cloud vendors.\relax }}{9}{table.caption.8}\protected@file@percent }
+\newlabel{tab:vendor_features}{{4}{9}{Features that differ between the cloud vendors.\relax }{table.caption.8}{}}
+\newlabel{lst:gcp_yaml}{{1}{10}{Configuration file of a GCP cloud account, \texttt {etc/accounts/rcc-gcp.yaml}. The project, service account and key names are placeholders}{lstlisting.1}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {1}{\ignorespaces Configuration file of a GCP cloud account, \texttt  {etc/accounts/rcc-gcp.yaml}. The project, service account and key names are placeholders.}}{10}{lstlisting.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {5}Applications}{10}{section.5}\protected@file@percent }
+\newlabel{sec:apps}{{5}{10}{Applications}{section.5}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.1}Running interactive and batch jobs}{10}{subsection.5.1}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces Screenshot of the Skyway CLI tool (top) and the terminal on the cloud instance in an interactive session (bottom).\relax }}{11}{figure.caption.10}\protected@file@percent }
+\newlabel{fig:cli}{{2}{11}{Screenshot of the Skyway CLI tool (top) and the terminal on the cloud instance in an interactive session (bottom).\relax }{figure.caption.10}{}}
+\newlabel{lst:batch}{{2}{12}{Example batch job script for AWS, submitted with \texttt {skyway\_batch}}{lstlisting.2}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {2}{\ignorespaces Example batch job script for AWS, submitted with \texttt  {skyway\_batch}.}}{12}{lstlisting.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.2}Submitting and monitoring cloud jobs}{12}{subsection.5.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.3}Managing budgets and monitoring usage}{12}{subsection.5.3}\protected@file@percent }
+\citation{ORCA2022}
+\citation{GROMACS2015}
+\citation{WEST2015,WEST2026}
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces A screenshot of the graphical user interface of Skyway Dashboard.\relax }}{13}{figure.caption.11}\protected@file@percent }
+\newlabel{fig:dashboard}{{3}{13}{A screenshot of the graphical user interface of Skyway Dashboard.\relax }{figure.caption.11}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {6}Use cases}{13}{section.6}\protected@file@percent }
+\newlabel{sec:usecases}{{6}{13}{Use cases}{section.6}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.1}Running traditional HPC applications}{13}{subsection.6.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2}Training ML models}{13}{subsection.6.2}\protected@file@percent }
+\newlabel{lst:budget_usage}{{3}{14}{Managing the budgets of a cloud account with \texttt {skyway\_budget}, and monitoring the usage with \texttt {skyway\_usage}. The user names and amounts are illustrative}{lstlisting.3}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {3}{\ignorespaces Managing the budgets of a cloud account with \texttt  {skyway\_budget}, and monitoring the usage with \texttt  {skyway\_usage}. The user names and amounts are illustrative.}}{14}{lstlisting.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.3}Pulling and using container images}{14}{subsection.6.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.4}Using GCP Agent Platform through batch jobs}{14}{subsection.6.4}\protected@file@percent }
+\newlabel{sec:genai}{{6.4}{14}{Using GCP Agent Platform through batch jobs}{subsection.6.4}{}}
+\newlabel{lst:genai_job}{{4}{15}{Batch job script \texttt {genai\_job.sh} that runs Listing \ref {lst:genai_check} on a GCP node}{lstlisting.4}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {4}{\ignorespaces Batch job script \texttt  {genai\_job.sh} that runs Listing \ref {lst:genai_check} on a GCP node.}}{15}{lstlisting.4}\protected@file@percent }
+\newlabel{lst:genai_check}{{5}{15}{Python code \texttt {genai\_check.py} that calls a Gemini model through Vertex AI with the credentials of the node}{lstlisting.5}{}}
+\@writefile{lol}{\contentsline {lstlisting}{\numberline {5}{\ignorespaces Python code \texttt  {genai\_check.py} that calls a Gemini model through Vertex AI with the credentials of the node.}}{15}{lstlisting.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {7}Production usage}{15}{section.7}\protected@file@percent }
+\newlabel{sec:evaluation}{{7}{15}{Production usage}{section.7}{}}
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces Share of the sessions, instance-hours and cost by instance class, out of 2,925 sessions, 44,775 instance-hours and \$150,988.\relax }}{16}{figure.caption.14}\protected@file@percent }
+\newlabel{fig:usage_class}{{4}{16}{Share of the sessions, instance-hours and cost by instance class, out of 2,925 sessions, 44,775 instance-hours and \$150,988.\relax }{figure.caption.14}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {5}{\ignorespaces Node types used in the period, sorted by instance-hours within each class, with the vCPUs, memory and GPUs per node. A session is counted in the period in which it started.\relax }}{17}{table.caption.15}\protected@file@percent }
+\newlabel{tab:usage_types}{{5}{17}{Node types used in the period, sorted by instance-hours within each class, with the vCPUs, memory and GPUs per node. A session is counted in the period in which it started.\relax }{table.caption.15}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {8}Open problems and invitation to contribute}{17}{section.8}\protected@file@percent }
+\newlabel{sec:open}{{8}{17}{Open problems and invitation to contribute}{section.8}{}}
+\@writefile{toc}{\contentsline {paragraph}{Security and isolation}{17}{section*.17}\protected@file@percent }
+\@writefile{lof}{\contentsline {figure}{\numberline {5}{\ignorespaces Durations of the 2,925 sessions started in the period (1,367 CPU-only and 1,558 GPU): number of sessions by instance class (top), and share of the instance-hours held by each duration bucket (bottom). The buckets have unequal widths.\relax }}{18}{figure.caption.16}\protected@file@percent }
+\newlabel{fig:usage_duration}{{5}{18}{Durations of the 2,925 sessions started in the period (1,367 CPU-only and 1,558 GPU): number of sessions by instance class (top), and share of the instance-hours held by each duration bucket (bottom). The buckets have unequal widths.\relax }{figure.caption.16}{}}
+\@writefile{toc}{\contentsline {paragraph}{Accounting}{18}{section*.18}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Allocations and reporting}{18}{section*.19}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Scheduler integration}{18}{section*.20}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Interfaces}{18}{section*.21}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Backends}{18}{section*.22}\protected@file@percent }
+\bibstyle{elsarticle-num}
+\bibdata{references}
+\bibcite{Marathe2013}{{1}{}{{}}{{}}}
+\bibcite{ParallelCluster}{{2}{}{{}}{{}}}
+\bibcite{CycleCloud}{{3}{}{{}}{{}}}
+\bibcite{CloudBank2021}{{4}{}{{}}{{}}}
+\bibcite{STRIDES}{{5}{}{{}}{{}}}
+\bibcite{OpenStack}{{6}{}{{}}{{}}}
+\bibcite{Yuxing2021}{{7}{}{{}}{{}}}
+\bibcite{SkyPilot2023}{{8}{}{{}}{{}}}
+\bibcite{Skypilot}{{9}{}{{}}{{}}}
+\bibcite{Slurm2003}{{10}{}{{}}{{}}}
+\bibcite{ClusterToolkit}{{11}{}{{}}{{}}}
+\bibcite{SlurmElastic}{{12}{}{{}}{{}}}
+\bibcite{HTCondorAnnex}{{13}{}{{}}{{}}}
+\bibcite{Parsl2019}{{14}{}{{}}{{}}}
+\@writefile{toc}{\contentsline {section}{\numberline {9}Conclusion}{19}{section.9}\protected@file@percent }
+\newlabel{sec:conclusion}{{9}{19}{Conclusion}{section.9}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {10}Acknowledgments}{19}{section.10}\protected@file@percent }
+\bibcite{funcX2020}{{15}{}{{}}{{}}}
+\bibcite{ApacheLibcloud}{{16}{}{{}}{{}}}
+\bibcite{Mithril}{{17}{}{{}}{{}}}
+\bibcite{Jetstream2021}{{18}{}{{}}{{}}}
+\bibcite{ACCESS2023}{{19}{}{{}}{{}}}
+\bibcite{ColdFront2021}{{20}{}{{}}{{}}}
+\bibcite{XDMoD2015}{{21}{}{{}}{{}}}
+\bibcite{OnDemand2018}{{22}{}{{}}{{}}}
+\bibcite{pandas2010}{{23}{}{{}}{{}}}
+\bibcite{Streamlit}{{24}{}{{}}{{}}}
+\bibcite{ORCA2022}{{25}{}{{}}{{}}}
+\bibcite{GROMACS2015}{{26}{}{{}}{{}}}
+\bibcite{WEST2015}{{27}{}{{}}{{}}}
+\bibcite{WEST2026}{{28}{}{{}}{{}}}
+\providecommand\NAT@force@numbers{}\NAT@force@numbers
+\gdef \@abspage@last{20}

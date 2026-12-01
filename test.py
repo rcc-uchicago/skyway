@@ -1,9 +1,11 @@
+# Copyright (c) 2019-2026 The University of Chicago.
+# Part of skyway, released under the BSD 3-Clause License.
+
 # module load python/anaconda-2021.05
 # python -m venv skyway-env
 # source activate skyway-env
 # pip install pandas pyyaml pymysql tabulate boto3 apache-libcloud cryptography paramiko
-# export SKYWAYROOT=/home/ndtrung/Codes/skyway-github
-# export SKYWAYROOT=/project/rcc/trung/skyway-github
+# export SKYWAYROOT=/path/to/skyway
 
 # for PI-test to create nodes: needs an ami-id and a security group, and a key pair 
 

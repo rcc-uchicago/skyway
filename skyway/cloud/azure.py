@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 The University of Chicago.
+# Copyright (c) 2019-2026 The University of Chicago.
 # Part of skyway, released under the BSD 3-Clause License.
 
 # Maintainer: Trung Nguyen
@@ -142,6 +142,9 @@ class AZURE(Cloud):
         return nodes, output_str            
 
     def create_nodes(self, node_type: str, node_names = [], interactive = False, need_confirmation = True, walltime = None, image_id = "", location = ""):
+
+        if not self.check_active():
+            return
 
         if node_type not in self.vendor['node-types']:
             raise Exception(f'Node type {node_type} is not available in this account.')
@@ -482,6 +485,9 @@ class AZURE(Cloud):
             print(f"  VM {vm_name} stopped.")
 
     def restart_nodes(self, IDs=[], node_names=[], need_confirmation=True, walltime=None):
+        if not self.check_active():
+            return
+
         compute_client = ComputeManagementClient(self.credentials, self.account['subscription_id'])
         resource_group_name = self.account['resource_group']
 
@@ -965,7 +971,7 @@ class AZURE(Cloud):
                 return power_state.lower()
         return 'unknown'
 
-    def get_running_cost(self, verbose=True, user_name=None):
+    def get_running_cost(self, verbose=True, user_name=None, df=None):
 
         current_time = datetime.now(timezone.utc)
         if user_name is None:

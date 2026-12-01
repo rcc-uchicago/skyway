@@ -1,0 +1,154 @@
+#!/usr/bin/env python
+import argparse
+import os
+import sys
+
+import colorama
+from colorama import Fore
+from tabulate import tabulate
+
+import skyway
+from skyway.cloud.aws import AWS
+from skyway.cloud.gcp import GCP
+from skyway.cloud.azure import AZURE
+from skyway.cloud.oci import OCI
+from skyway.cloud.slurm import SLURMCluster
+from skyway import account as acct_mod
+
+
+def parse_script(filename):
+    jobname, account, constraint, walltime = "", "", "", ""
+    with open(filename, 'r') as f:
+        for line in f:
+            if "#SBATCH" not in line:
+                continue
+            line = line.replace('#SBATCH ', '').strip()
+            line = line.replace(' ', '')
+            args = line.split('=')
+            if len(args) == 2:
+                if args[0] == "-job-name":     jobname    = args[1]
+                if args[0] == "--account":     account    = args[1]
+                if args[0] == "--constraint":  constraint = args[1]
+                if args[0] == "--time":        walltime   = args[1]
+    return {'jobname': jobname, 'account': account, 'constraint': constraint, 'walltime': walltime}
+
+
+def get_budget(user_name, accounts_to_search):
+    """Return the minimum remaining balance across accessible accounts."""
+    balance = None
+    for acct_name in accounts_to_search:
+        try:
+            if 'aws' in acct_name:
+                acct = AWS(acct_name)
+            elif 'gcp' in acct_name:
+                acct = GCP(acct_name)
+            elif 'azure' in acct_name:
+                acct = AZURE(acct_name)
+            elif 'oci' in acct_name:
+                acct = OCI(acct_name)
+            elif 'midway' in acct_name or 'slurm' in acct_name:
+                acct = SLURMCluster(acct_name)
+            else:
+                continue
+            _, remaining = acct.get_cost_and_usage_from_db(user_name=user_name)
+            if balance is None or remaining < balance:
+                balance = remaining
+        except Exception:
+            continue
+    return balance
+
+
+if __name__ == "__main__":
+    colorama.init(autoreset=True)
+
+    parser = argparse.ArgumentParser(description="Skyway Advisor — recommend or match an instance for a job script")
+    parser.add_argument("script", help="Path to the job script")
+    parser.add_argument("--ai", action="store_true", default=bool(os.environ.get('ANTHROPIC_API_KEY')),
+                        help="Use AI recommendation (requires ANTHROPIC_API_KEY; auto-enabled if key is set)")
+    args = parser.parse_args()
+
+    if not os.path.isfile(args.script):
+        print(f"Error: script file '{args.script}' not found.")
+        sys.exit(1)
+
+    script_args = parse_script(args.script)
+    constraint = script_args['constraint']
+    user_name = os.environ.get('USER', '')
+
+    all_accounts = acct_mod.accounts()
+    accounts_to_search = [a for a in all_accounts if "rcc" in a]
+
+    print(Fore.GREEN + "Skyway Advisor")
+    print(f"Script : {args.script}")
+    print(f"User   : {user_name}\n")
+
+    # --- AI path ---
+    if args.ai:
+        if not os.environ.get('ANTHROPIC_API_KEY'):
+            print(Fore.YELLOW + "ANTHROPIC_API_KEY is not set. Falling back to table lookup.")
+            args.ai = False
+        else:
+            with open(args.script, 'r') as f:
+                script_text = f.read()
+
+            budget = get_budget(user_name, accounts_to_search)
+
+            print(Fore.CYAN + "Analyzing job script with AI ...")
+            try:
+                from skyway.advisor import suggest
+                result = suggest(script_text, accounts_to_search, budget=budget)
+            except RuntimeError as e:
+                print(Fore.YELLOW + f"AI advisor unavailable: {e}. Falling back to table lookup.")
+                args.ai = False
+            else:
+                acct_rec  = result.get('account', '')
+                type_rec  = result.get('type_key', '')
+                reasoning = result.get('reasoning', '')
+                alts      = result.get('alternatives', [])
+
+                print(Fore.GREEN + "\nRecommendation:")
+                print(f"  Account    : {acct_rec}")
+                print(f"  Type       : {type_rec}")
+                print(f"  Reasoning  : {reasoning}")
+                if alts:
+                    print(f"  Alternatives:")
+                    for alt in alts:
+                        print(f"    - {alt}")
+                print()
+                sys.exit(0)
+
+    # --- Table-lookup fallback (original behaviour) ---
+    if not constraint:
+        print(Fore.YELLOW + "No --constraint found in script. Listing all available instance types:\n")
+
+    data = []
+    for acct_name in accounts_to_search:
+        try:
+            if 'aws' in acct_name:
+                acct = AWS(acct_name)
+            elif 'gcp' in acct_name:
+                acct = GCP(acct_name)
+            elif 'azure' in acct_name:
+                acct = AZURE(acct_name)
+            elif 'oci' in acct_name:
+                acct = OCI(acct_name)
+            elif 'midway' in acct_name or 'slurm' in acct_name:
+                acct = SLURMCluster(acct_name)
+            else:
+                continue
+        except Exception:
+            continue
+
+        node_types = acct.vendor.get('node-types', {})
+        for type_key, cfg in node_types.items():
+            if constraint and type_key != constraint:
+                continue
+            data.append([acct_name, type_key, cfg.get('name', ''), cfg.get('price', ''), acct.onpremises])
+
+    if data:
+        label = f"Accounts matching constraint '{constraint}':" if constraint else "Available accounts and instance types:"
+        print(label)
+        print(tabulate(data, headers=['Account', 'Type', 'Instance Name', '$/hr', 'On-premises']))
+        print()
+    else:
+        print(Fore.YELLOW + f"No matching instance type '{constraint}' found across accounts.")
